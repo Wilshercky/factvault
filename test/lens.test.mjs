@@ -404,6 +404,7 @@ test('renderLens fails closed on invalid UTF-8 (0xFF), NUL bytes, and corrupt JS
         check_id: 'acme-net-debt-ratio',
         entity_id: 'acme-corp',
         state: 'PASS',
+        spec_hash: 'ae5a1dbe2eb58291764793cfa39d37f81553e4b9ab09b121d7ca45781fd22eab',
         evaluated_value: 2.0,
       },
     ],
@@ -1023,4 +1024,252 @@ test('CLI render-lens --json drains >64KB piped stdout cleanly without truncatio
   assert.equal(parsed.ok, true);
   assert.equal(parsed.files_scanned, 352);
   assert.equal(parsed.files_updated, 352);
+});
+
+// --- Round-1 Blind Review Regression Tests (B1-B5, C1) ---
+
+test('B1: leading UTF-8 BOM (EF BB BF) is preserved byte-for-byte on render and idempotent re-run, with lint exit 0', (t) => {
+  const vault = copyFixtureVault(t);
+  assert.equal(evaluateVaultChecks(vault, { asOf: '2026-12-28' }).ok, true);
+
+  const acmePath = path.join(vault, 'lens/entities/acme-corp.md');
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const body = [
+    '---',
+    'entity: acme-corp',
+    '---',
+    '',
+    '# ACME Corp',
+    '',
+    CHECKS_MARKER_START,
+    'stale',
+    CHECKS_MARKER_END,
+    '',
+    OPERATOR_NOTES_HEADING,
+    '',
+    '- Human BOM note with [[nordic-ind]].',
+    '',
+  ].join('\n');
+  const originalBuf = Buffer.concat([bom, Buffer.from(body, 'utf8')]);
+  fs.writeFileSync(acmePath, originalBuf);
+
+  assert.equal(lintVault(vault).ok, true);
+
+  // First render preserves exact leading EF BB BF and every byte outside markers
+  const r1 = renderLens(vault);
+  assert.equal(r1.ok, true, r1.message);
+  const afterBuf1 = fs.readFileSync(acmePath);
+  assert.deepEqual(afterBuf1.subarray(0, 3), bom, 'Leading UTF-8 BOM EF BB BF must be preserved');
+
+  const startMarkerBuf = Buffer.from(CHECKS_MARKER_START, 'utf8');
+  const endMarkerBuf = Buffer.from(CHECKS_MARKER_END, 'utf8');
+  const origStartEnd = originalBuf.indexOf(startMarkerBuf) + startMarkerBuf.length;
+  const origEndStart = originalBuf.indexOf(endMarkerBuf);
+  const afterStartEnd = afterBuf1.indexOf(startMarkerBuf) + startMarkerBuf.length;
+  const afterEndStart = afterBuf1.indexOf(endMarkerBuf);
+  assert.deepEqual(afterBuf1.subarray(0, afterStartEnd), originalBuf.subarray(0, origStartEnd));
+  assert.deepEqual(afterBuf1.subarray(afterEndStart), originalBuf.subarray(origEndStart));
+
+  // Post-render lint exits 0
+  assert.equal(runCli(['lint', vault]).status, 0);
+
+  // Idempotent re-run leaves zero diff and preserves exact BOM bytes
+  const r2 = renderLens(vault);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.files_updated, 0);
+  assert.equal(r2.files_unchanged, 2);
+  assert.deepEqual(fs.readFileSync(acmePath), afterBuf1);
+});
+
+test('B2: JSON-escaped U+0000 (NUL) in check title or breach review note fails closed with zero writes and lint stays 0', (t) => {
+  // Case 1: JSON-escaped \u0000 in a proposed check title
+  const vTitle = copyFixtureVault(t);
+  const acmePath1 = path.join(vTitle, 'lens/entities/acme-corp.md');
+  const nordicPath1 = path.join(vTitle, 'lens/entities/nordic-ind.md');
+  const acmeBefore1 = fs.readFileSync(acmePath1);
+  const nordicBefore1 = fs.readFileSync(nordicPath1);
+
+  const checksPath = path.join(vTitle, 'checks/nordic-ind.checks.json');
+  const checksDoc = readJson(checksPath);
+  checksDoc.checks[1].title = 'Injected \u0000 NUL title';
+  writeJson(checksPath, checksDoc);
+
+  // Confirm JSON-escaped \u0000 passes lint cleanly before render-lens
+  assert.equal(runCli(['lint', vTitle]).status, 0);
+
+  const cliTitle = runCli(['render-lens', vTitle, '--json']);
+  assert.equal(cliTitle.status, 1);
+  const parsedTitle = JSON.parse(cliTitle.stdout);
+  assert.equal(parsedTitle.ok, false);
+  assert.equal(parsedTitle.code, 'NUL_BYTE_NOT_ALLOWED');
+  assert.deepEqual(fs.readFileSync(acmePath1), acmeBefore1);
+  assert.deepEqual(fs.readFileSync(nordicPath1), nordicBefore1);
+  assert.equal(runCli(['lint', vTitle]).status, 0);
+
+  // Case 2: JSON-escaped \u0000 in a breach review note
+  const vNote = copyFixtureVault(t);
+  const acmePath2 = path.join(vNote, 'lens/entities/acme-corp.md');
+  const nordicPath2 = path.join(vNote, 'lens/entities/nordic-ind.md');
+  const acmeBefore2 = fs.readFileSync(acmePath2);
+  const nordicBefore2 = fs.readFileSync(nordicPath2);
+
+  fs.appendFileSync(
+    path.join(vNote, 'state/breach-reviews.jsonl'),
+    `${JSON.stringify({
+      check_id: 'nordic-ebit-margin',
+      action: 'confirm',
+      note: 'Review with \u0000 nul byte',
+      reviewed_at: '2026-12-28T12:00:00Z',
+    })}\n`,
+    'utf8'
+  );
+
+  assert.equal(runCli(['lint', vNote]).status, 0);
+
+  const cliNote = runCli(['render-lens', vNote, '--json']);
+  assert.equal(cliNote.status, 1);
+  const parsedNote = JSON.parse(cliNote.stdout);
+  assert.equal(parsedNote.ok, false);
+  assert.equal(parsedNote.code, 'NUL_BYTE_NOT_ALLOWED');
+  assert.deepEqual(fs.readFileSync(acmePath2), acmeBefore2);
+  assert.deepEqual(fs.readFileSync(nordicPath2), nordicBefore2);
+  assert.equal(runCli(['lint', vNote]).status, 0);
+
+  // Direct spliceFencedChecksBlock output guard also rejects NUL bytes
+  const spliceNul = spliceFencedChecksBlock(
+    `# X\n${CHECKS_MARKER_START}\n${CHECKS_MARKER_END}\n${OPERATOR_NOTES_HEADING}\n`,
+    ['bad\0line']
+  );
+  assert.equal(spliceNul.ok, false);
+  assert.equal(spliceNul.code, 'NUL_BYTE_NOT_ALLOWED');
+});
+
+test('B3: duplicate or conflicting check_id entries in state/last-run.json fail closed with zero lens writes', (t) => {
+  const vault = copyFixtureVault(t);
+  assert.equal(evaluateVaultChecks(vault, { asOf: '2026-12-28' }).ok, true);
+
+  const acmePath = path.join(vault, 'lens/entities/acme-corp.md');
+  const nordicPath = path.join(vault, 'lens/entities/nordic-ind.md');
+  const acmeBefore = fs.readFileSync(acmePath, 'utf8');
+  const nordicBefore = fs.readFileSync(nordicPath, 'utf8');
+
+  // Append a conflicting PASS entry for nordic-ebit-margin after the real BREACH
+  const lastRunPath = path.join(vault, 'state/last-run.json');
+  const lastRun = readJson(lastRunPath);
+  const nordicReal = lastRun.results.find((r) => r.check_id === 'nordic-ebit-margin');
+  assert.equal(nordicReal.state, 'BREACH');
+  lastRun.results.push({
+    ...nordicReal,
+    state: 'PASS',
+    reason_code: 'CHECK_PASSED',
+    message: 'Conflicting duplicate PASS',
+  });
+  writeJson(lastRunPath, lastRun);
+
+  const cli = runCli(['render-lens', vault, '--json']);
+  assert.equal(cli.status, 1);
+  const parsed = JSON.parse(cli.stdout);
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.code, 'DUPLICATE_LAST_RUN_RESULT');
+  assert.equal(fs.readFileSync(acmePath, 'utf8'), acmeBefore);
+  assert.equal(fs.readFileSync(nordicPath, 'utf8'), nordicBefore);
+});
+
+test('B4: unbound state/last-run.json missing spec_hash fails closed and edited+reapproved check never renders stale PASS', (t) => {
+  // Case 1: Removing spec_hash from ACME result in state/last-run.json fails closed with UNBOUND_LAST_RUN_RESULT
+  const vUnbound = copyFixtureVault(t);
+  assert.equal(evaluateVaultChecks(vUnbound, { asOf: '2026-12-28' }).ok, true);
+
+  const acmePath1 = path.join(vUnbound, 'lens/entities/acme-corp.md');
+  const nordicPath1 = path.join(vUnbound, 'lens/entities/nordic-ind.md');
+  const acmeBefore1 = fs.readFileSync(acmePath1, 'utf8');
+  const nordicBefore1 = fs.readFileSync(nordicPath1, 'utf8');
+
+  const lastRunPath1 = path.join(vUnbound, 'state/last-run.json');
+  const lastRun1 = readJson(lastRunPath1);
+  delete lastRun1.results.find((r) => r.check_id === 'acme-net-debt-ratio').spec_hash;
+  writeJson(lastRunPath1, lastRun1);
+
+  const cliUnbound = runCli(['render-lens', vUnbound, '--json']);
+  assert.equal(cliUnbound.status, 1);
+  const parsedUnbound = JSON.parse(cliUnbound.stdout);
+  assert.equal(parsedUnbound.ok, false);
+  assert.equal(parsedUnbound.code, 'UNBOUND_LAST_RUN_RESULT');
+  assert.equal(fs.readFileSync(acmePath1, 'utf8'), acmeBefore1);
+  assert.equal(fs.readFileSync(nordicPath1, 'utf8'), nordicBefore1);
+
+  // Case 2: Valid spec_hash in last-run.json, then threshold edited to 1.00 and re-approved WITHOUT re-running check -> NOT_EVALUATED (never stale PASS)
+  const vReapproved = copyFixtureVault(t);
+  assert.equal(evaluateVaultChecks(vReapproved, { asOf: '2026-12-28' }).ok, true);
+
+  const acmeChecksPath = path.join(vReapproved, 'checks/acme-corp.checks.json');
+  const acmeChecks = readJson(acmeChecksPath);
+  acmeChecks.checks[0].threshold = '1.00';
+  writeJson(acmeChecksPath, acmeChecks);
+
+  assert.equal(
+    activateCheck(vReapproved, 'acme-net-debt-ratio', {
+      approvalRef: 'reapprove-tighter-1.00',
+      approvedAt: '2026-12-28T15:00:00Z',
+    }).ok,
+    true
+  );
+
+  const renderRes = renderLens(vReapproved);
+  assert.equal(renderRes.ok, true, renderRes.message);
+  const acmeMd = fs.readFileSync(path.join(vReapproved, 'lens/entities/acme-corp.md'), 'utf8');
+  assert.match(
+    acmeMd,
+    new RegExp(
+      '\\| `acme-net-debt-ratio` \\|.*\\| `active` \\| `NOT_EVALUATED` \\| — \\| `<= 1\\.00` \\| `primary_xbrl` \\| `none` \\|'
+    )
+  );
+  assert.equal(acmeMd.includes('`PASS`'), false, 'Stale PASS must never be rendered after spec_hash changes');
+});
+
+test('B5: nested vault inside parent git repo fails closed when git binary is unavailable in PATH', (t) => {
+  const parentDir = makeTempDir(t, 'factvault-m4-nested-git-');
+  const gitInit = spawnSync('git', ['init', parentDir], { encoding: 'utf8' });
+  assert.equal(gitInit.status, 0, gitInit.stderr);
+
+  const nestedVault = path.join(parentDir, 'vault');
+  fs.cpSync(FIXTURE_VAULT, nestedVault, { recursive: true });
+
+  const acmePath = path.join(nestedVault, 'lens/entities/acme-corp.md');
+  const nordicPath = path.join(nestedVault, 'lens/entities/nordic-ind.md');
+  const acmeBefore = fs.readFileSync(acmePath, 'utf8');
+  const nordicBefore = fs.readFileSync(nordicPath, 'utf8');
+
+  // Run CLI with empty PATH so `git` cannot be spawned
+  const cliNoGit = runCli(['render-lens', nestedVault, '--json'], {
+    env: { ...process.env, PATH: '' },
+  });
+  assert.equal(cliNoGit.status, 1);
+  const parsed = JSON.parse(cliNoGit.stdout);
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.code, 'GIT_STATUS_FAILED');
+
+  // Both untracked lens pages MUST remain untouched
+  assert.equal(fs.readFileSync(acmePath, 'utf8'), acmeBefore);
+  assert.equal(fs.readFileSync(nordicPath, 'utf8'), nordicBefore);
+});
+
+test('C1: omitted --ref and --note exit 1 consistently in both text and --json modes', (t) => {
+  const vault = copyFixtureVault(t);
+
+  const actText = runCli(['check', 'activate', vault, 'acme-stale-ocf-check']);
+  assert.equal(actText.status, 1);
+  assert.match(actText.stderr, /requires --ref/);
+
+  const actJson = runCli(['check', 'activate', vault, 'acme-stale-ocf-check', '--json']);
+  assert.equal(actJson.status, 1);
+  assert.equal(JSON.parse(actJson.stdout).code, 'MISSING_REQUIRED_OPTION');
+
+  const breachText = runCli(['breach', 'confirm', vault, 'nordic-ebit-margin']);
+  assert.equal(breachText.status, 1);
+  assert.match(breachText.stderr, /requires --note/);
+
+  const breachJson = runCli(['breach', 'confirm', vault, 'nordic-ebit-margin', '--json']);
+  assert.equal(breachJson.status, 1);
+  assert.equal(JSON.parse(breachJson.stdout).code, 'MISSING_REQUIRED_OPTION');
 });

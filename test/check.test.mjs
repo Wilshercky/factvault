@@ -1084,13 +1084,13 @@ test('CLI check, check activate, and breach work end-to-end with post-command li
   assert.equal(tamperJson.summary.TAMPER_OR_UNAPPROVED, 1);
   assert.equal(runCli(['lint', vault]).status, 0);
 
-  // Usage errors exit 2
+  // Usage errors exit 2; missing required options (--ref / --note) exit 1 across text and --json
   assert.equal(runCli(['check']).status, 2);
   assert.equal(runCli(['check', 'activate', vault]).status, 2);
-  assert.equal(runCli(['check', 'activate', vault, 'acme-net-debt-ratio']).status, 2);
+  assert.equal(runCli(['check', 'activate', vault, 'acme-net-debt-ratio']).status, 1);
   assert.equal(runCli(['breach']).status, 2);
   assert.equal(runCli(['breach', 'invalid', vault, 'acme-net-debt-ratio', '--note', 'x']).status, 2);
-  assert.equal(runCli(['breach', 'confirm', vault, 'acme-net-debt-ratio']).status, 2);
+  assert.equal(runCli(['breach', 'confirm', vault, 'acme-net-debt-ratio']).status, 1);
   assert.equal(runCli(['check', vault, '--bogus']).status, 2);
 });
 

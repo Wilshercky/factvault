@@ -60,8 +60,9 @@ Global Options:
 Exit Codes:
   0  Success (lint passed, checks evaluated with zero integrity failures, or lens rendered)
   1  Operational, validation, or integrity failure (lint error, TAMPER_OR_UNAPPROVED,
-     missing option value, fail-closed preflight/I/O error, or unimplemented command)
-  2  CLI usage error (missing/extra arguments or unknown command/option)
+     missing required option or option value such as --ref/--note/--as-of, fail-closed
+     preflight/I/O error, or unimplemented command)
+  2  CLI usage error (missing/extra positional arguments or unknown command/option)
 `;
 
 function usageError(message, jsonOutput = false) {
@@ -305,14 +306,11 @@ function handleCheckActivate(rest) {
     );
   }
   if (approvalRef === undefined) {
-    if (jsonOutput) {
-      return optionValueError(
-        'check activate requires --ref <approval-ref>.',
-        true,
-        'MISSING_REQUIRED_OPTION'
-      );
-    }
-    return usageError('check activate requires --ref <approval-ref>.');
+    return optionValueError(
+      'check activate requires --ref <approval-ref>.',
+      jsonOutput,
+      'MISSING_REQUIRED_OPTION'
+    );
   }
 
   const [targetDir, checkId] = positionals;
@@ -561,14 +559,11 @@ function handleBreach(rest) {
     );
   }
   if (note === undefined) {
-    if (jsonOutput) {
-      return optionValueError(
-        `breach ${action} requires --note <text>.`,
-        true,
-        'MISSING_REQUIRED_OPTION'
-      );
-    }
-    return usageError(`breach ${action} requires --note <text>.`);
+    return optionValueError(
+      `breach ${action} requires --note <text>.`,
+      jsonOutput,
+      'MISSING_REQUIRED_OPTION'
+    );
   }
 
   const [targetDir, checkId] = positionals;

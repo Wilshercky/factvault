@@ -10,6 +10,7 @@ import {
   OPERATOR_NOTES_HEADING,
   PROVENANCE_TIERS,
   RECORD_ID_REGEX,
+  SHA256_HEX_REGEX,
   STATE_FILES,
   isPlainObject,
   isSafeFilename,
@@ -22,7 +23,6 @@ import {
   validateExactDecimalString,
   validateLastRunDocument,
 } from '../vault/contract.mjs';
-import { assertCleanLensGit } from '../vault/lint.mjs';
 import { computeSpecHash } from '../check/canonical.mjs';
 import { loadEntityFacts, selectActiveFact } from '../check/facts.mjs';
 import {
@@ -53,6 +53,84 @@ const OPERATOR_DISPLAY = Object.freeze({
 const FENCE_OPEN_REGEX = new RegExp('^ {0,3}(' + '`{3,}|~{3,})(.*)$');
 const FENCE_CLOSE_REGEX = new RegExp('^ {0,3}(' + '`{3,}|~{3,})[ \\t]*$');
 const LINE_TERMINATOR_REGEX = new RegExp('\\r\\n|\\r|\\n|\\u2028|\\u2029', 'g');
+const UTF8_PRESERVE_BOM_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const MAX_ANCESTOR_WALK_DEPTH = 256;
+
+function containsNul(value) {
+  return typeof value === 'string' && value.includes('\0');
+}
+
+function findNulInValue(value, fieldPath) {
+  if (typeof value === 'string') {
+    return value.includes('\0') ? fieldPath : null;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const hit = findNulInValue(value[i], `${fieldPath}[${i}]`);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+  if (isPlainObject(value)) {
+    for (const key of Object.keys(value)) {
+      if (key.includes('\0')) return `${fieldPath}.<key>`;
+      const hit = findNulInValue(value[key], `${fieldPath}.${key}`);
+      if (hit !== null) return hit;
+    }
+  }
+  return null;
+}
+
+function readConfinedLensMarkdownPreserveBom(realRoot, relSegments) {
+  const resolved = resolveConfinedPath(realRoot, relSegments, {
+    mustExist: true,
+    expectType: 'file',
+    allowLeafSymlink: false,
+  });
+  if (!resolved.ok) return resolved;
+
+  let buf;
+  try {
+    buf = fs.readFileSync(resolved.fullPath);
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'IO_READ_ERROR',
+      path: resolved.relPath,
+      message: `Cannot read "${resolved.relPath}" (${err?.code || 'ERR'}): ${err.message}`,
+    };
+  }
+
+  if (buf.includes(0)) {
+    return {
+      ok: false,
+      code: 'INVALID_UTF8',
+      path: resolved.relPath,
+      message: `${resolved.relPath}: File contains NUL bytes`,
+    };
+  }
+
+  let text;
+  try {
+    text = UTF8_PRESERVE_BOM_DECODER.decode(buf);
+  } catch {
+    return {
+      ok: false,
+      code: 'INVALID_UTF8',
+      path: resolved.relPath,
+      message: `${resolved.relPath}: File contains invalid UTF-8 bytes`,
+    };
+  }
+
+  return {
+    ok: true,
+    exists: true,
+    fullPath: resolved.fullPath,
+    relPath: resolved.relPath,
+    text,
+    rawBytes: buf,
+  };
+}
 
 function failRender(code, message, extra = {}) {
   return Object.freeze({
@@ -123,9 +201,10 @@ export function parseLensMarkers(content) {
   for (let i = 0; i < rawLines.length; i += 1) {
     const rawLine = rawLines[i];
     const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    const structuralLine = i === 0 && line.startsWith('\uFEFF') ? line.slice(1) : line;
 
     if (!inFence) {
-      const openMatch = FENCE_OPEN_REGEX.exec(line);
+      const openMatch = FENCE_OPEN_REGEX.exec(structuralLine);
       if (openMatch) {
         const marker = openMatch[1];
         const info = openMatch[2];
@@ -138,7 +217,7 @@ export function parseLensMarkers(content) {
         }
       }
     } else {
-      const closeMatch = FENCE_CLOSE_REGEX.exec(line);
+      const closeMatch = FENCE_CLOSE_REGEX.exec(structuralLine);
       if (
         closeMatch &&
         closeMatch[1][0] === fenceChar &&
@@ -152,7 +231,7 @@ export function parseLensMarkers(content) {
       continue;
     }
 
-    if (line.trimEnd() === OPERATOR_NOTES_HEADING) {
+    if (structuralLine.trimEnd() === OPERATOR_NOTES_HEADING) {
       operatorNotesLines.push(i);
     }
 
@@ -261,19 +340,64 @@ export function spliceFencedChecksBlock(content, renderedLines) {
     };
   }
 
+  for (let i = 0; i < renderedLines.length; i += 1) {
+    const line = renderedLines[i];
+    if (containsNul(line)) {
+      return {
+        ok: false,
+        code: 'NUL_BYTE_NOT_ALLOWED',
+        message: `Rendered line ${i + 1} contains a forbidden NUL (U+0000) character`,
+      };
+    }
+    if (line.includes(CHECKS_MARKER_START) || line.includes(CHECKS_MARKER_END)) {
+      return {
+        ok: false,
+        code: 'POST_SPLICE_INVARIANT_FAILED',
+        message: `Rendered line ${i + 1} contains unescaped cli:checks marker`,
+      };
+    }
+    if (line.replace(/\r$/, '').trimEnd() === OPERATOR_NOTES_HEADING) {
+      return {
+        ok: false,
+        code: 'POST_SPLICE_INVARIANT_FAILED',
+        message: `Rendered line ${i + 1} contains forbidden "${OPERATOR_NOTES_HEADING}" heading inside fenced block`,
+      };
+    }
+  }
+
   const { eol, startEndOffset, endOffset } = parsed;
   const prefix = content.slice(0, startEndOffset);
   const suffix = content.slice(endOffset);
   const body = renderedLines.join(eol);
   const updated = `${prefix}${eol}${body}${eol}${suffix}`;
 
+  const updatedBuf = Buffer.from(updated, 'utf8');
+  if (updatedBuf.includes(0)) {
+    return {
+      ok: false,
+      code: 'NUL_BYTE_NOT_ALLOWED',
+      message: 'Rendered lens output contains forbidden 0x00 NUL byte',
+    };
+  }
+
   // Belt-and-suspenders invariant check: spliced output must remain structurally valid
+  // and preserve prefix/suffix bytes outside the fenced block identically.
   const verify = parseLensMarkers(updated);
   if (!verify.ok) {
     return {
       ok: false,
       code: 'POST_SPLICE_INVARIANT_FAILED',
       message: `Rendered output failed marker safety invariant (${verify.code}): ${verify.message}`,
+    };
+  }
+  if (
+    updated.slice(0, verify.startEndOffset) !== prefix ||
+    updated.slice(verify.endOffset) !== suffix
+  ) {
+    return {
+      ok: false,
+      code: 'POST_SPLICE_INVARIANT_FAILED',
+      message: 'Rendered output failed outside-marker byte-for-byte preservation check',
     };
   }
 
@@ -418,9 +542,9 @@ export function renderEntityChecksBlock({
       } else if (
         lastRunEntry &&
         lastRunEntry.state !== 'TAMPER_OR_UNAPPROVED' &&
-        (lastRunEntry.spec_hash === undefined ||
-          lastRunEntry.spec_hash === null ||
-          lastRunEntry.spec_hash === specHash)
+        typeof lastRunEntry.spec_hash === 'string' &&
+        SHA256_HEX_REGEX.test(lastRunEntry.spec_hash) &&
+        lastRunEntry.spec_hash === specHash
       ) {
         effectiveState = lastRunEntry.state;
       } else {
@@ -458,48 +582,106 @@ export function renderEntityChecksBlock({
   return { lines, states: renderedStates };
 }
 
+function findAncestorGitMarker(startDir) {
+  let current = startDir;
+  for (let depth = 0; depth < MAX_ANCESTOR_WALK_DEPTH; depth += 1) {
+    const candidate = path.join(current, '.git');
+    try {
+      const st = fs.lstatSync(candidate);
+      if (st.isDirectory() || st.isFile() || st.isSymbolicLink()) {
+        return { ok: true, found: true, gitMarkerPath: candidate };
+      }
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') {
+        return {
+          ok: false,
+          code: 'GIT_STATUS_FAILED',
+          message: `Cannot inspect ancestor git marker at "${candidate}" (${err?.code || 'ERR'}): ${err?.message || String(err)}`,
+        };
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return { ok: true, found: false, gitMarkerPath: null };
+    }
+    current = parent;
+  }
+  return {
+    ok: false,
+    code: 'GIT_STATUS_FAILED',
+    message: 'Exceeded maximum ancestor depth while checking for git repository',
+  };
+}
+
 function checkGitWorktreeSafety(realRoot) {
+  const ancestor = findAncestorGitMarker(realRoot);
+  if (!ancestor.ok) {
+    return ancestor;
+  }
+
+  const hasGitEnv = Boolean(process.env.GIT_DIR || process.env.GIT_WORK_TREE);
+  if (!ancestor.found && !hasGitEnv) {
+    return { ok: true, insideGitWorktree: false };
+  }
+
   const worktreeCheck = spawnSync(
     'git',
     ['-C', realRoot, 'rev-parse', '--is-inside-work-tree'],
     { encoding: 'utf8' }
   );
 
-  const hasLocalDotGit = fs.existsSync(path.join(realRoot, '.git'));
-
   if (worktreeCheck.error) {
-    if (hasLocalDotGit) {
-      return {
-        ok: false,
-        code: 'GIT_STATUS_FAILED',
-        message: `Cannot run git check for lens/: ${worktreeCheck.error.message}`,
-      };
-    }
-    return { ok: true, insideGitWorktree: false };
-  }
-
-  if (worktreeCheck.status === 0 && worktreeCheck.stdout.trim() === 'true') {
-    const cleanRes = assertCleanLensGit(realRoot);
-    if (!cleanRes.ok) {
-      return {
-        ok: false,
-        code: cleanRes.code,
-        message: cleanRes.message,
-        dirtyOutput: cleanRes.dirtyOutput,
-      };
-    }
-    return { ok: true, insideGitWorktree: true };
-  }
-
-  if (hasLocalDotGit) {
     return {
       ok: false,
-      code: 'NOT_A_GIT_WORKTREE',
-      message: 'Vault contains .git but is not a valid git worktree',
+      code: 'GIT_STATUS_FAILED',
+      message: `Vault is inside a git repository but git cannot be executed (${worktreeCheck.error.code || 'ERR'}): ${worktreeCheck.error.message}`,
     };
   }
 
-  return { ok: true, insideGitWorktree: false };
+  if (worktreeCheck.status !== 0) {
+    const detail = worktreeCheck.stderr.trim() || `exit ${worktreeCheck.status}`;
+    return {
+      ok: false,
+      code: 'GIT_STATUS_FAILED',
+      message: `git rev-parse failed for vault inside git repository: ${detail}`,
+    };
+  }
+
+  if (worktreeCheck.stdout.trim() !== 'true') {
+    return {
+      ok: false,
+      code: 'NOT_A_GIT_WORKTREE',
+      message: 'Vault contains or sits beneath .git but is not inside a valid git worktree',
+    };
+  }
+
+  const statusCheck = spawnSync(
+    'git',
+    ['-C', realRoot, 'status', '--porcelain=v1', '--untracked-files=all', '--', 'lens'],
+    { encoding: 'utf8' }
+  );
+  if (statusCheck.error || statusCheck.status !== 0) {
+    const detail = statusCheck.error
+      ? statusCheck.error.message
+      : statusCheck.stderr.trim() || `exit ${statusCheck.status}`;
+    return {
+      ok: false,
+      code: 'GIT_STATUS_FAILED',
+      message: `git status check failed for lens/: ${detail}`,
+    };
+  }
+
+  const dirty = statusCheck.stdout.trim();
+  if (dirty.length > 0) {
+    return {
+      ok: false,
+      code: 'DIRTY_LENS_GIT',
+      message: 'lens/ has uncommitted or untracked git changes',
+      dirtyOutput: dirty,
+    };
+  }
+
+  return { ok: true, insideGitWorktree: true };
 }
 
 function checkStateDirForSymlinks(realRoot) {
@@ -534,6 +716,14 @@ function checkStateDirForSymlinks(realRoot) {
 }
 
 function validateLastRunExtras(doc) {
+  const nulHit = findNulInValue(doc, STATE_FILES.LAST_RUN);
+  if (nulHit !== null) {
+    return {
+      ok: false,
+      code: 'NUL_BYTE_NOT_ALLOWED',
+      message: `${nulHit} contains a forbidden NUL (U+0000) character`,
+    };
+  }
   if (doc.as_of !== undefined && doc.as_of !== null && !isValidIsoDate(doc.as_of)) {
     return {
       ok: false,
@@ -541,8 +731,26 @@ function validateLastRunExtras(doc) {
       message: `${STATE_FILES.LAST_RUN}: as_of "${String(doc.as_of)}" must be a valid YYYY-MM-DD calendar date`,
     };
   }
+  const seenCheckIds = new Set();
   for (let i = 0; i < doc.results.length; i += 1) {
     const entry = doc.results[i];
+    if (seenCheckIds.has(entry.check_id)) {
+      return {
+        ok: false,
+        code: 'DUPLICATE_LAST_RUN_RESULT',
+        message: `${STATE_FILES.LAST_RUN}: duplicate result entry for check_id "${entry.check_id}"`,
+      };
+    }
+    seenCheckIds.add(entry.check_id);
+
+    if (typeof entry.spec_hash !== 'string' || !SHA256_HEX_REGEX.test(entry.spec_hash)) {
+      return {
+        ok: false,
+        code: 'UNBOUND_LAST_RUN_RESULT',
+        message: `${STATE_FILES.LAST_RUN}: results[${i}] (${entry.check_id}) must carry a valid 64-character lowercase SHA-256 spec_hash`,
+      };
+    }
+
     if (entry.evaluated_value !== undefined && entry.evaluated_value !== null) {
       const decCheck = validateExactDecimalString(
         entry.evaluated_value,
@@ -668,6 +876,14 @@ export function renderLens(dirPath, options = {}) {
   }
   const latestApprovalByCheckId = new Map();
   for (const { lineNum, record } of parsedApprovals.entries) {
+    const nulField = findNulInValue(record, `${STATE_FILES.APPROVALS}:${lineNum}`);
+    if (nulField !== null) {
+      return failRender(
+        'NUL_BYTE_NOT_ALLOWED',
+        `${nulField} contains a forbidden NUL (U+0000) character`,
+        { vaultRoot: realRoot, path: `${STATE_FILES.APPROVALS}:${lineNum}` }
+      );
+    }
     const errs = validateApprovalRecord(record);
     if (errs.length > 0) {
       return failRender(
@@ -700,6 +916,14 @@ export function renderLens(dirPath, options = {}) {
   }
   const latestReviewByCheckId = new Map();
   for (const { lineNum, record } of parsedReviews.entries) {
+    const nulField = findNulInValue(record, `${STATE_FILES.BREACH_REVIEWS}:${lineNum}`);
+    if (nulField !== null) {
+      return failRender(
+        'NUL_BYTE_NOT_ALLOWED',
+        `${nulField} contains a forbidden NUL (U+0000) character`,
+        { vaultRoot: realRoot, path: `${STATE_FILES.BREACH_REVIEWS}:${lineNum}` }
+      );
+    }
     const errs = validateBreachReviewRecord(record);
     if (errs.length > 0) {
       return failRender(
@@ -774,6 +998,14 @@ export function renderLens(dirPath, options = {}) {
     for (let i = 0; i < docEntry.doc.checks.length; i += 1) {
       const spec = docEntry.doc.checks[i];
       const specPath = `${docEntry.relPath}#checks[${i}]`;
+      const nulField = findNulInValue(spec, specPath);
+      if (nulField !== null) {
+        return failRender(
+          'NUL_BYTE_NOT_ALLOWED',
+          `${nulField} contains a forbidden NUL (U+0000) character`,
+          { vaultRoot: realRoot, path: specPath }
+        );
+      }
       if (!isPlainObject(spec)) {
         return failRender(
           'INVALID_CHECK_SCHEMA',
@@ -994,10 +1226,7 @@ export function renderLens(dirPath, options = {}) {
       );
     }
 
-    const readRes = readConfinedUtf8(realRoot, ['lens', 'entities', name], {
-      mustExist: true,
-      allowLeafSymlink: false,
-    });
+    const readRes = readConfinedLensMarkdownPreserveBom(realRoot, ['lens', 'entities', name]);
     if (!readRes.ok) {
       return failRender(readRes.code, readRes.message, {
         vaultRoot: realRoot,
