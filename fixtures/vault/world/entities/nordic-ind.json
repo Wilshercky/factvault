@@ -1,0 +1,10 @@
+{
+  "entity_id": "nordic-ind",
+  "name": "Nordic Industrial SA",
+  "jurisdiction": "EU",
+  "accounting_basis": "ifrs",
+  "reporting_currency": "EUR",
+  "reporting_cadence": "semi-annual",
+  "freshness_sla_days": 210,
+  "description": "100% synthetic EU manufacturing issuer for offline factvault testing."
+}

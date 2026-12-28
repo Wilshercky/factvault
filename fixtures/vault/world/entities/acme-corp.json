@@ -1,0 +1,10 @@
+{
+  "entity_id": "acme-corp",
+  "name": "ACME Corp",
+  "jurisdiction": "US",
+  "accounting_basis": "us-gaap",
+  "reporting_currency": "USD",
+  "reporting_cadence": "quarterly",
+  "freshness_sla_days": 120,
+  "description": "100% synthetic US industrial widgets issuer for offline factvault testing."
+}
