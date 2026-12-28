@@ -127,7 +127,7 @@ const ALLOWED_NUMBER_STATIC_PROPS = new Set([
   'MIN_SAFE_INTEGER',
 ]);
 
-const FORBIDDEN_DECIMAL_BRACKET_KEYS = new Set([
+const FORBIDDEN_DECIMAL_LITERAL_KEYS = new Set([
   PARSE_FLOAT_IDENT,
   MATH_IDENT,
   'pow',
@@ -140,7 +140,6 @@ const EXPRESSION_KEYWORDS = new Set([
   'return',
   'throw',
   'case',
-  'default',
   'delete',
   'void',
   'typeof',
@@ -148,7 +147,6 @@ const EXPRESSION_KEYWORDS = new Set([
   'await',
   'in',
   'instanceof',
-  'of',
   'new',
   'do',
   'else',
@@ -269,7 +267,6 @@ const OBJECT_BRACE_PRECEDING_KEYWORDS = new Set([
   'await',
   'in',
   'instanceof',
-  'of',
   'new',
 ]);
 
@@ -310,8 +307,28 @@ const TWO_CHAR_PUNCT = new Set([
   '^=',
 ]);
 
+const SPACE_SEPARATOR_RE = /^\p{Space_Separator}$/u;
+const ID_START_RE = /^[\p{ID_Start}$_]$/u;
+const ID_CONTINUE_RE = /^[\p{ID_Continue}$\u200c\u200d]$/u;
+
 function isLineTerminator(ch) {
   return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
+}
+
+function isHorizontalWhitespace(ch) {
+  return (
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '\f' ||
+    ch === '\v' ||
+    ch === '\u00a0' ||
+    ch === '\ufeff' ||
+    SPACE_SEPARATOR_RE.test(ch)
+  );
+}
+
+function isJsWhitespace(ch) {
+  return isHorizontalWhitespace(ch) || isLineTerminator(ch);
 }
 
 function isDigit(ch) {
@@ -328,65 +345,67 @@ function isHexDigit(ch) {
   );
 }
 
-function isIdentStart(ch) {
-  const code = ch.charCodeAt(0);
-  return (
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 95 ||
-    code === 36 ||
-    code >= 128
-  );
+function readCodePoint(source, index) {
+  const cp = source.codePointAt(index);
+  const char = String.fromCodePoint(cp);
+  return { char, length: char.length };
 }
 
-function isIdentPart(ch) {
-  return isIdentStart(ch) || isDigit(ch);
+function isIdentStartChar(char) {
+  return ID_START_RE.test(char);
 }
 
-function isJsWhitespace(ch) {
-  return (
-    ch === ' ' ||
-    ch === '\t' ||
-    ch === '\f' ||
-    ch === '\v' ||
-    ch === '\u00a0' ||
-    ch === '\ufeff' ||
-    isLineTerminator(ch)
-  );
+function isIdentPartChar(char) {
+  return ID_CONTINUE_RE.test(char);
 }
 
-function decodeUnicodeEscapes(raw) {
-  if (!raw.includes('\\')) {
-    return raw;
+function readIdentUnicodeEscape(source, index, isStart) {
+  const len = source.length;
+  if (source[index] !== '\\' || source[index + 1] !== 'u') {
+    return { ok: false, reason: 'Invalid unicode escape prefix in identifier' };
   }
-  let result = '';
-  for (let i = 0; i < raw.length; i += 1) {
-    if (raw[i] === '\\' && raw[i + 1] === 'u') {
-      if (raw[i + 2] === '{') {
-        const close = raw.indexOf('}', i + 3);
-        if (close !== -1) {
-          const hex = raw.slice(i + 3, close);
-          if (/^[0-9a-fA-F]+$/.test(hex)) {
-            const cp = parseInt(hex, 16);
-            if (cp <= 0x10ffff) {
-              result += String.fromCodePoint(cp);
-              i = close;
-              continue;
-            }
-          }
-        }
-      } else if (i + 5 < raw.length) {
-        const hex = raw.slice(i + 2, i + 6);
-        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-          result += String.fromCharCode(parseInt(hex, 16));
-          i += 5;
-          continue;
-        }
-      }
+  let hex;
+  let endIndex;
+  if (source[index + 2] === '{') {
+    const close = source.indexOf('}', index + 3);
+    if (close === -1) {
+      return {
+        ok: false,
+        reason: 'Unterminated unicode code point escape in identifier',
+      };
     }
-    result += raw[i];
+    hex = source.slice(index + 3, close);
+    if (hex.length === 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
+      return {
+        ok: false,
+        reason: 'Invalid unicode code point escape in identifier',
+      };
+    }
+    endIndex = close + 1;
+  } else {
+    if (index + 6 > len) {
+      return { ok: false, reason: 'Truncated unicode escape in identifier' };
+    }
+    hex = source.slice(index + 2, index + 6);
+    if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+      return { ok: false, reason: 'Invalid unicode escape in identifier' };
+    }
+    endIndex = index + 6;
   }
-  return result;
+
+  const cp = parseInt(hex, 16);
+  if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) {
+    return { ok: false, reason: 'Out-of-range unicode escape in identifier' };
+  }
+  const decoded = String.fromCodePoint(cp);
+  const valid = isStart ? isIdentStartChar(decoded) : isIdentPartChar(decoded);
+  if (!valid) {
+    return {
+      ok: false,
+      reason: 'Decoded unicode escape is not a valid identifier character',
+    };
+  }
+  return { ok: true, decoded, endIndex };
 }
 
 function decodeStringContent(rawBody) {
@@ -458,19 +477,24 @@ function decodeStringContent(rawBody) {
 }
 
 /**
- * Single-pass token-aware ECMAScript lexer producing both non-comment tokens
- * and comment-stripped source text (preserving all 4 ECMAScript line
- * terminators). Disambiguates regex literals vs division using paren/brace
- * stacks and handles string/template line continuations including \\\r\n.
+ * Single-pass fail-closed token-aware ECMAScript lexer producing non-comment
+ * tokens, comment-stripped source text (preserving all 4 ECMAScript line
+ * terminators), and any lexerErrors encountered on malformed/unterminated
+ * constructs. Disambiguates regex literals vs division using paren/brace/body
+ * stacks and handles full Unicode identifiers and ES2019 string literals.
  */
 function scanJs(source) {
   const tokens = [];
   const out = [];
+  const lexerErrors = [];
   const len = source.length;
   let i = 0;
   let expectRegex = true;
+  let atStatementStart = true;
+  let asyncAtStatementStart = null;
   const parenStack = [];
   const braceStack = [];
+  const pendingBodyStack = [];
 
   if (len >= 2 && source[0] === '#' && source[1] === '!') {
     while (i < len && !isLineTerminator(source[i])) {
@@ -485,9 +509,12 @@ function scanJs(source) {
     i += 1;
     while (i < len) {
       const c = source[i];
-      if (c === '\\' && i + 1 < len) {
+      if (c === '\\') {
         out.push(c);
         i += 1;
+        if (i >= len) {
+          break;
+        }
         if (source[i] === '\r' && i + 1 < len && source[i + 1] === '\n') {
           out.push('\r', '\n');
           i += 2;
@@ -504,6 +531,8 @@ function scanJs(source) {
         tokens.push({ type: 'template', value: raw, isNoSub: false });
         braceStack.push('template-expr');
         expectRegex = true;
+        atStatementStart = false;
+        asyncAtStatementStart = null;
         return;
       }
       out.push(c);
@@ -516,22 +545,27 @@ function scanJs(source) {
           isNoSub: startCh === '`',
         });
         expectRegex = false;
+        atStatementStart = false;
+        asyncAtStatementStart = null;
         return;
       }
     }
+    lexerErrors.push('Unterminated template literal');
     const raw = source.slice(start, i);
     tokens.push({ type: 'template', value: raw, isNoSub: false });
     expectRegex = false;
+    atStatementStart = false;
+    asyncAtStatementStart = null;
   }
 
-  while (i < len) {
+  function scanNext() {
     const ch = source[i];
     const next = i + 1 < len ? source[i + 1] : '';
 
     if (isJsWhitespace(ch)) {
       out.push(ch);
       i += 1;
-      continue;
+      return;
     }
 
     // Line comment: // ... (stops at any of \n, \r, \u2028, \u2029)
@@ -542,36 +576,46 @@ function scanJs(source) {
         out.push(' ');
         i += 1;
       }
-      continue;
+      return;
     }
 
     // Block comment: /* ... */ (preserves all 4 ECMAScript line terminators)
     if (ch === '/' && next === '*') {
       out.push(' ', ' ');
       i += 2;
+      let closed = false;
       while (i < len) {
         if (source[i] === '*' && i + 1 < len && source[i + 1] === '/') {
           out.push(' ', ' ');
           i += 2;
+          closed = true;
           break;
         }
         out.push(isLineTerminator(source[i]) ? source[i] : ' ');
         i += 1;
       }
-      continue;
+      if (!closed) {
+        lexerErrors.push('Unterminated block comment');
+      }
+      return;
     }
 
-    // String literal ('...' or "...") with \\\r\n and line-continuation handling
+    // Quoted string literal ('...' or "...") per ES2019:
+    // literal \u2028/\u2029 are valid inside strings; only unescaped \n/\r or EOF fails closed.
     if (ch === '\'' || ch === '"') {
       const quote = ch;
       const start = i;
       out.push(ch);
       i += 1;
+      let closed = false;
       while (i < len) {
         const c = source[i];
         out.push(c);
         i += 1;
-        if (c === '\\' && i < len) {
+        if (c === '\\') {
+          if (i >= len) {
+            break;
+          }
           if (source[i] === '\r' && i + 1 < len && source[i + 1] === '\n') {
             out.push('\r', '\n');
             i += 2;
@@ -581,13 +625,22 @@ function scanJs(source) {
           }
           continue;
         }
-        if (c === quote || isLineTerminator(c)) {
+        if (c === quote) {
+          closed = true;
+          break;
+        }
+        if (c === '\n' || c === '\r') {
           break;
         }
       }
+      if (!closed) {
+        lexerErrors.push('Unterminated string literal');
+      }
       tokens.push({ type: 'string', value: source.slice(start, i) });
       expectRegex = false;
-      continue;
+      atStatementStart = false;
+      asyncAtStatementStart = null;
+      return;
     }
 
     // Template literal start or continuation after template-expr closing '}'
@@ -601,7 +654,7 @@ function scanJs(source) {
         braceStack.pop();
       }
       scanTemplateChunk(ch);
-      continue;
+      return;
     }
 
     // Regex literal when expectRegex is true (checked after // and /*)
@@ -610,6 +663,7 @@ function scanJs(source) {
       out.push(ch);
       i += 1;
       let inCharClass = false;
+      let closed = false;
       while (i < len) {
         const c = source[i];
         if (isLineTerminator(c)) {
@@ -617,7 +671,10 @@ function scanJs(source) {
         }
         out.push(c);
         i += 1;
-        if (c === '\\' && i < len && !isLineTerminator(source[i])) {
+        if (c === '\\') {
+          if (i >= len || isLineTerminator(source[i])) {
+            break;
+          }
           out.push(source[i]);
           i += 1;
           continue;
@@ -627,16 +684,28 @@ function scanJs(source) {
         } else if (c === ']') {
           inCharClass = false;
         } else if (c === '/' && !inCharClass) {
-          while (i < len && isIdentPart(source[i])) {
-            out.push(source[i]);
-            i += 1;
+          closed = true;
+          while (i < len) {
+            const flagCp = readCodePoint(source, i);
+            if (!isIdentPartChar(flagCp.char)) {
+              break;
+            }
+            for (let k = 0; k < flagCp.length; k += 1) {
+              out.push(source[i + k]);
+            }
+            i += flagCp.length;
           }
           break;
         }
       }
+      if (!closed) {
+        lexerErrors.push('Unterminated regex literal');
+      }
       tokens.push({ type: 'regex', value: source.slice(start, i) });
       expectRegex = false;
-      continue;
+      atStatementStart = false;
+      asyncAtStatementStart = null;
+      return;
     }
 
     // Numeric / BigInt literal
@@ -691,52 +760,127 @@ function scanJs(source) {
       }
       tokens.push({ type: 'number', value: source.slice(start, i) });
       expectRegex = false;
-      continue;
+      atStatementStart = false;
+      asyncAtStatementStart = null;
+      return;
     }
 
-    // Identifier or keyword (supporting \uXXXX / \u{...} escapes)
-    if (isIdentStart(ch) || (ch === '\\' && next === 'u')) {
-      const start = i;
+    // Identifier or keyword (full Unicode code points + \uXXXX / \u{...} escapes)
+    const firstCp = readCodePoint(source, i);
+    if (isIdentStartChar(firstCp.char) || (ch === '\\' && next === 'u')) {
+      let decodedIdent = '';
+      let isFirst = true;
+      let identFailed = false;
+
       while (i < len) {
         if (source[i] === '\\' && source[i + 1] === 'u') {
-          if (source[i + 2] === '{') {
-            const close = source.indexOf('}', i + 3);
-            if (close !== -1) {
-              for (let k = i; k <= close; k += 1) {
-                out.push(source[k]);
-              }
-              i = close + 1;
-              continue;
-            }
-          } else if (i + 5 < len) {
-            for (let k = i; k < i + 6; k += 1) {
-              out.push(source[k]);
-            }
-            i += 6;
-            continue;
+          const esc = readIdentUnicodeEscape(source, i, isFirst);
+          if (!esc.ok) {
+            lexerErrors.push(esc.reason);
+            out.push('\\', 'u');
+            i += 2;
+            identFailed = true;
+            break;
           }
+          for (let k = i; k < esc.endIndex; k += 1) {
+            out.push(source[k]);
+          }
+          decodedIdent += esc.decoded;
+          i = esc.endIndex;
+          isFirst = false;
+          continue;
         }
-        if (i === start ? isIdentStart(source[i]) : isIdentPart(source[i])) {
-          out.push(source[i]);
-          i += 1;
-        } else {
+        const cp = readCodePoint(source, i);
+        const matches = isFirst
+          ? isIdentStartChar(cp.char)
+          : isIdentPartChar(cp.char);
+        if (!matches) {
           break;
         }
+        for (let k = 0; k < cp.length; k += 1) {
+          out.push(source[i + k]);
+        }
+        decodedIdent += cp.char;
+        i += cp.length;
+        isFirst = false;
       }
-      const rawIdent = source.slice(start, i);
-      const ident = decodeUnicodeEscapes(rawIdent);
-      const prevTok = tokens.length > 0 ? tokens[tokens.length - 1] : null;
-      const isPropertyName =
-        prevTok?.type === 'punctuator' &&
-        (prevTok.value === '.' || prevTok.value === '?.');
-      tokens.push({ type: 'identifier', value: ident });
-      expectRegex = !isPropertyName && EXPRESSION_KEYWORDS.has(ident);
-      continue;
+
+      if (!identFailed && decodedIdent.length > 0) {
+        const prevTok = tokens.length > 0 ? tokens[tokens.length - 1] : null;
+        const isPropertyName =
+          prevTok?.type === 'punctuator' &&
+          (prevTok.value === '.' || prevTok.value === '?.');
+        const prevAsyncStmtStart = asyncAtStatementStart;
+        asyncAtStatementStart = null;
+
+        tokens.push({ type: 'identifier', value: decodedIdent });
+
+        if (isPropertyName) {
+          expectRegex = false;
+          atStatementStart = false;
+        } else if (decodedIdent === 'async') {
+          asyncAtStatementStart = atStatementStart;
+          expectRegex = false;
+          atStatementStart = false;
+        } else if (decodedIdent === 'function') {
+          const isStmtStart =
+            prevAsyncStmtStart !== null ? prevAsyncStmtStart : atStatementStart;
+          pendingBodyStack.push({
+            kind: isStmtStart ? 'block' : 'expr-body',
+            parenDepth: parenStack.length,
+          });
+          expectRegex = false;
+          atStatementStart = false;
+        } else if (decodedIdent === 'class') {
+          pendingBodyStack.push({
+            kind: atStatementStart ? 'block' : 'expr-body',
+            parenDepth: parenStack.length,
+          });
+          expectRegex = false;
+          atStatementStart = false;
+        } else if (decodedIdent === 'export') {
+          expectRegex = false;
+          atStatementStart = true;
+        } else if (
+          decodedIdent === 'default' &&
+          prevTok?.type === 'identifier' &&
+          prevTok.value === 'export'
+        ) {
+          expectRegex = true;
+          atStatementStart = true;
+        } else if (decodedIdent === 'else' || decodedIdent === 'do') {
+          expectRegex = true;
+          atStatementStart = true;
+        } else if (EXPRESSION_KEYWORDS.has(decodedIdent)) {
+          expectRegex = true;
+          atStatementStart = false;
+        } else {
+          expectRegex = false;
+          atStatementStart = false;
+        }
+      } else {
+        expectRegex = false;
+        atStatementStart = false;
+        asyncAtStatementStart = null;
+      }
+      return;
+    }
+
+    // Stray backslash outside string/template/regex/valid unicode identifier fails closed
+    if (ch === '\\') {
+      lexerErrors.push('Unexpected backslash outside literal');
+      out.push(ch);
+      i += 1;
+      expectRegex = false;
+      atStatementStart = false;
+      asyncAtStatementStart = null;
+      return;
     }
 
     // Punctuators (longest match first)
     const prevTok = tokens.length > 0 ? tokens[tokens.length - 1] : null;
     const prevPrevTok = tokens.length > 1 ? tokens[tokens.length - 2] : null;
+    asyncAtStatementStart = null;
 
     let punct = null;
     if (i + 4 <= len && FOUR_CHAR_PUNCT.has(source.slice(i, i + 4))) {
@@ -771,32 +915,80 @@ function scanJs(source) {
         CONTROL_PAREN_KEYWORDS.has(prevTok.value);
       parenStack.push(isControlParen ? 'control-paren' : 'expr-paren');
       expectRegex = true;
+      atStatementStart = false;
     } else if (punct === ')') {
       const kind = parenStack.pop();
       expectRegex = kind === 'control-paren';
+      atStatementStart = kind === 'control-paren';
     } else if (punct === '{') {
-      const isObjectBrace =
-        (prevTok?.type === 'punctuator' &&
-          OBJECT_BRACE_PRECEDING_PUNCTUATORS.has(prevTok.value)) ||
-        (prevTok?.type === 'identifier' &&
-          OBJECT_BRACE_PRECEDING_KEYWORDS.has(prevTok.value));
-      braceStack.push(isObjectBrace ? 'object' : 'block');
-      expectRegex = true;
+      const topPending =
+        pendingBodyStack.length > 0
+          ? pendingBodyStack[pendingBodyStack.length - 1]
+          : null;
+      if (topPending && topPending.parenDepth === parenStack.length) {
+        pendingBodyStack.pop();
+        braceStack.push(topPending.kind);
+        expectRegex = true;
+        atStatementStart = true;
+      } else {
+        const isObjectBrace =
+          (prevTok?.type === 'punctuator' &&
+            OBJECT_BRACE_PRECEDING_PUNCTUATORS.has(prevTok.value)) ||
+          (prevTok?.type === 'identifier' &&
+            OBJECT_BRACE_PRECEDING_KEYWORDS.has(prevTok.value));
+        braceStack.push(isObjectBrace ? 'object' : 'block');
+        expectRegex = true;
+        atStatementStart = !isObjectBrace;
+      }
     } else if (punct === '}') {
       const kind = braceStack.pop();
-      expectRegex = kind !== 'object';
+      if (kind === 'object' || kind === 'expr-body') {
+        expectRegex = false;
+        atStatementStart = false;
+      } else {
+        expectRegex = true;
+        atStatementStart = true;
+      }
+    } else if (punct === ';') {
+      while (
+        pendingBodyStack.length > 0 &&
+        pendingBodyStack[pendingBodyStack.length - 1].parenDepth ===
+          parenStack.length
+      ) {
+        pendingBodyStack.pop();
+      }
+      expectRegex = true;
+      atStatementStart = true;
     } else if (punct === '++' || punct === '--') {
-      // Preserve current expectRegex state across prefix/postfix ++ and --
+      atStatementStart = false;
     } else if (EXPRESSION_PUNCTUATORS.has(punct)) {
       expectRegex = true;
+      atStatementStart = false;
     } else {
       expectRegex = false;
+      atStatementStart = false;
     }
+  }
+
+  while (i < len) {
+    const startIndex = i;
+    scanNext();
+    // Strict unconditional progress guard: guarantees termination on every iteration
+    if (i <= startIndex) {
+      lexerErrors.push(`Lexer failed to advance at offset ${startIndex}`);
+      out.push(source[startIndex]);
+      i = startIndex + 1;
+    }
+  }
+
+  if (braceStack.includes('template-expr')) {
+    lexerErrors.push('Unterminated template literal expression');
   }
 
   return {
     tokens,
     stripped: out.join(''),
+    lexerErrors,
   };
 }
 
@@ -815,17 +1007,11 @@ function checkDecimalEngineTokens(tokens, relPath, errors) {
     const next = idx + 1 < tokens.length ? tokens[idx + 1] : null;
     const next2 = idx + 2 < tokens.length ? tokens[idx + 2] : null;
 
-    // Bracketed string/template lookup: obj['Number'], obj["Math"]["pow"], obj['parseFloat']
-    if (
-      (tok.type === 'string' || (tok.type === 'template' && tok.isNoSub)) &&
-      prev?.type === 'punctuator' &&
-      prev.value === '['
-    ) {
+    // Ban exact forbidden string/template literal keys anywhere in src/decimal/
+    if (tok.type === 'string' || (tok.type === 'template' && tok.isNoSub)) {
       const decoded = decodeStringContent(tok.value.slice(1, -1));
-      if (FORBIDDEN_DECIMAL_BRACKET_KEYS.has(decoded)) {
-        errors.push(
-          `IEEE-754 bracketed "${decoded}" lookup forbidden in ${relPath}`
-        );
+      if (FORBIDDEN_DECIMAL_LITERAL_KEYS.has(decoded)) {
+        errors.push(`IEEE-754 forbidden literal "${decoded}" in ${relPath}`);
       }
       continue;
     }
@@ -1075,7 +1261,11 @@ function walkAndScan(rootDir, realRoot, currentDir, errors) {
     const checkCodeSafety = isCodeGuardTarget(relPath);
     const checkDecimalEngine = isDecimalEngineTarget(relPath);
     if (checkCodeSafety || checkDecimalEngine) {
-      const { tokens, stripped } = scanJs(text);
+      const { tokens, stripped, lexerErrors } = scanJs(text);
+
+      for (const lexErr of lexerErrors) {
+        errors.push(`JS lexer error (${lexErr}) in ${relPath}`);
+      }
 
       if (checkCodeSafety) {
         for (const rule of CODE_SAFETY_RULES) {

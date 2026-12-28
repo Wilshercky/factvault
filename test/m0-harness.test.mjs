@@ -290,7 +290,21 @@ test('runGuard fails closed on IEEE-754 float coercion inside src/decimal/', (t)
     ['bracket-number-double.mjs', `export const y = globalThis [ "${num}" ] (x);\n`],
     ['bracket-number-template.mjs', `export const y = globalThis[\`${num}\`](x);\n`],
     ['bracket-number-escaped.mjs', `export const y = globalThis["\\u004eumber"](x);\n`],
-    ['unicode-ident-number.mjs', `export const y = Num\\u0062er("0.1");\n`],
+    ['paren-bracket-number.mjs', `export const y = globalThis[("${num}")]("0.1");\n`],
+    ['string-destructure-number.mjs', `const { "${num}": n } = globalThis; export const y = n("0.1");\n`],
+    ['indirect-key-number.mjs', `const k = "${num}"; export const y = globalThis[k]("0.1");\n`],
+    ['string-destructure-parsefloat.mjs', `const { "${pf}": f } = globalThis; export const y = f("0.1");\n`],
+    ['unicode-ident-number.mjs', `export const y = N\\u0075mber("0.1");\n`],
+    ['nbsp-after-number.mjs', `export const y = ${num}\u00a0("0.1");\n`],
+    ['u2028-after-number.mjs', `export const y = ${num}\u2028("0.1");\n`],
+    ['u2029-after-number.mjs', `export const y = ${num}\u2029("0.1");\n`],
+    ['es2019-u2028-in-string.mjs', `const s = "abc\u2028//"; export const y = ${num}("0.1");\n`],
+    ['es2019-u2029-in-string.mjs', `const s = "abc\u2029//"; export const y = ${num}("0.1");\n`],
+    ['contextual-of-div.mjs', `const of = 2; export const q = of / ${num}("0.1");\n`],
+    ['fn-expr-div.mjs', `export const q = function() {} / ${num}("0.1");\n`],
+    ['async-fn-expr-div.mjs', `export const q = async function() {} / ${num}("0.1");\n`],
+    ['class-expr-div.mjs', `export const q = class {} / ${num}("0.1");\n`],
+    ['fn-decl-then-regex.mjs', `const q = 1; function f() {} /[/*]/.test("a"); export const y = ${num}("0.1");\n`],
     ['call-number.mjs', `export const y = ${num}.call(null, x);\n`],
     ['apply-number.mjs', `export const y = ${num} . apply (null, [x]);\n`],
     ['bind-number.mjs', `export const y = ${num} . bind (null);\n`],
@@ -308,6 +322,7 @@ test('runGuard fails closed on IEEE-754 float coercion inside src/decimal/', (t)
     ['global-pow.mjs', 'export const p = globalThis.Math.' + 'pow(10, 2);\n'],
     ['bracket-pow.mjs', "export const p = Math['" + "pow'](10, 2);\n"],
     ['bracket-math-pow.mjs', 'export const p = globalThis["Math"]["pow"](10, 2);\n'],
+    ['paren-bracket-math-pow.mjs', 'export const p = globalThis[("Math")][("pow")](10, 2);\n'],
     ['destructured-math.mjs', 'const { pow } = Math; export const p = pow(10, 2);\n'],
   ];
 
@@ -347,6 +362,32 @@ test('runGuard catches CODE_SAFETY_RULES after control-paren regex and line term
   }
 });
 
+test('runGuard fails closed on malformed or unterminated JS constructs without hanging', (t) => {
+  const malformedFiles = [
+    ['truncated-unicode-eof.mjs', 'const x = 1; \\u'],
+    ['truncated-unicode-short.mjs', 'const x = \\u12;'],
+    ['empty-unicode-brace.mjs', 'const x = \\u{};'],
+    ['unterminated-string-eof.mjs', 'const x = "unterminated'],
+    ['unterminated-string-lf.mjs', 'const x = "unterminated\nconst y = 1;\n'],
+    ['unterminated-template.mjs', 'const x = `unterminated'],
+    ['unterminated-block-comment.mjs', 'const x = 1; /* unterminated'],
+    ['unterminated-regex.mjs', 'const x = /unterminated\nconst y = 1;\n'],
+  ];
+
+  for (const [filename, code] of malformedFiles) {
+    const tmpDir = createValidFixture(t);
+    fs.mkdirSync(path.join(tmpDir, 'src', 'decimal'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'src', 'decimal', filename), code);
+
+    const result = runGuard(tmpDir);
+    assert.equal(result.ok, false, `Expected guard to fail closed for ${filename}`);
+    assert.ok(
+      result.errors.some((e) => e.includes(`src/decimal/${filename}`)),
+      `Expected error mentioning src/decimal/${filename}, got: ${result.errors.join('; ')}`
+    );
+  }
+});
+
 test('runGuard ignores JS comments for code bans while keeping safe Number helpers and messages allowed', (t) => {
   const tmpDir = createValidFixture(t);
   fs.mkdirSync(path.join(tmpDir, 'src', 'decimal'), { recursive: true });
@@ -358,6 +399,7 @@ test('runGuard ignores JS comments for code bans while keeping safe Number helpe
       `al("1") new Func` +
       `tion("1") */`,
     `export const msg = "${num} is forbidden";`,
+    `export const tag = '[object ${num}]';`,
     'export function isValidScale(s) {',
     '  return typeof s === "number" && Number.isInteger(s) && Number.isSafeInteger(s) && !Number.isNaN(s) && Number.isFinite(s) && s <= Number.MAX_SAFE_INTEGER && s >= Number.MIN_SAFE_INTEGER;',
     '}',
