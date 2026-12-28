@@ -116,18 +116,276 @@ const CODE_SAFETY_RULES = [
 
 const DECIMAL_ENGINE_RULES = [
   {
-    name: 'IEEE-754 parseFloat call',
-    regex: new RegExp('\\bparse' + 'Float\\s*\\('),
+    name: 'IEEE-754 parseFloat reference',
+    regex: new RegExp('\\bparse' + 'Float\\b'),
   },
   {
     name: 'IEEE-754 Number() coercion call',
-    regex: new RegExp('(?<!\\.)\\bNum' + 'ber\\s*\\('),
+    regex: new RegExp('\\bNum' + 'ber\\s*(?:\\?\\.\\s*)?\\('),
+  },
+  {
+    name: 'IEEE-754 qualified Number reference',
+    regex: new RegExp(
+      '\\b(?:globalThis|window|self)\\s*(?:\\?\\.\\s*|\\.\\s*)Num' +
+        'ber\\b(?!\\s*(?:\\?\\.\\s*|\\.\\s*)(?:isInteger|isSafeInteger|isNaN|isFinite|MAX_SAFE_INTEGER|MIN_SAFE_INTEGER)\\b)'
+    ),
+  },
+  {
+    name: 'IEEE-754 new Number constructor',
+    regex: new RegExp('\\bnew\\s*\\(?\\s*(?:(?:globalThis|window|self)\\s*(?:\\?\\.\\s*|\\.\\s*))?Num' + 'ber\\b'),
+  },
+  {
+    name: 'IEEE-754 bracketed Number lookup',
+    regex: new RegExp('(?:\\?\\.\\s*)?\\[\\s*[\'"`]' + 'Num' + 'ber[\'"`]\\s*\\]'),
+  },
+  {
+    name: 'IEEE-754 Number.call/apply/bind invocation',
+    regex: new RegExp(
+      '\\bNum' +
+        'ber\\s*(?:(?:\\?\\.\\s*|\\.\\s*)(?:call|apply|bind)\\b|(?:\\?\\.\\s*)?\\[\\s*[\'"`](?:call|apply|bind)[\'"`]\\s*\\])'
+    ),
   },
   {
     name: 'IEEE-754 Math.pow call',
-    regex: new RegExp('\\bMath\\.' + 'pow\\s*\\('),
+    regex: new RegExp(
+      '\\bMath\\s*(?:(?:\\?\\.\\s*|\\.\\s*)pow\\b|(?:\\?\\.\\s*)?\\[\\s*[\'"`]pow[\'"`]\\s*\\])'
+    ),
   },
 ];
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return',
+  'case',
+  'throw',
+  'else',
+  'do',
+  'typeof',
+  'void',
+  'delete',
+  'in',
+  'instanceof',
+  'new',
+  'of',
+  'yield',
+  'await',
+]);
+
+const REGEX_PRECEDING_PUNCT = new Set([
+  '(',
+  '[',
+  '{',
+  ',',
+  ';',
+  ':',
+  '?',
+  '=',
+  '!',
+  '&',
+  '|',
+  '^',
+  '~',
+  '+',
+  '-',
+  '*',
+  '%',
+  '<',
+  '>',
+]);
+
+function isIdentStart(ch) {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 36
+  );
+}
+
+function isIdentPart(ch) {
+  const code = ch.charCodeAt(0);
+  return isIdentStart(ch) || (code >= 48 && code <= 57);
+}
+
+/**
+ * Single-pass JS comment stripper that replaces line (//) and block (/* *\/)
+ * comments with spaces while preserving line breaks, string literals,
+ * template literals (including nested ${...} expressions), and regex literals.
+ */
+export function stripJsComments(source) {
+  const out = [];
+  const len = source.length;
+  let i = 0;
+  let canStartRegex = true;
+  const templateBraceDepths = [];
+
+  while (i < len) {
+    const ch = source[i];
+    const next = i + 1 < len ? source[i + 1] : '';
+
+    if (ch === '/' && next === '/') {
+      out.push(' ', ' ');
+      i += 2;
+      while (i < len && source[i] !== '\n' && source[i] !== '\r') {
+        out.push(' ');
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      out.push(' ', ' ');
+      i += 2;
+      while (i < len) {
+        if (source[i] === '*' && i + 1 < len && source[i + 1] === '/') {
+          out.push(' ', ' ');
+          i += 2;
+          break;
+        }
+        out.push(source[i] === '\n' || source[i] === '\r' ? source[i] : ' ');
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === '\'' || ch === '"') {
+      const quote = ch;
+      out.push(ch);
+      i += 1;
+      while (i < len) {
+        const c = source[i];
+        out.push(c);
+        i += 1;
+        if (c === '\\' && i < len) {
+          out.push(source[i]);
+          i += 1;
+          continue;
+        }
+        if (c === quote || c === '\n' || c === '\r') {
+          break;
+        }
+      }
+      canStartRegex = false;
+      continue;
+    }
+
+    if (
+      ch === '`' ||
+      (ch === '}' &&
+        templateBraceDepths.length > 0 &&
+        templateBraceDepths[templateBraceDepths.length - 1] === 1)
+    ) {
+      if (ch === '}') {
+        templateBraceDepths.pop();
+      }
+      out.push(ch);
+      i += 1;
+      while (i < len) {
+        const c = source[i];
+        if (c === '\\' && i + 1 < len) {
+          out.push(c, source[i + 1]);
+          i += 2;
+          continue;
+        }
+        if (c === '$' && i + 1 < len && source[i + 1] === '{') {
+          out.push('$', '{');
+          i += 2;
+          templateBraceDepths.push(1);
+          canStartRegex = true;
+          break;
+        }
+        out.push(c);
+        i += 1;
+        if (c === '`') {
+          canStartRegex = false;
+          break;
+        }
+      }
+      continue;
+    }
+
+    if (ch === '/' && canStartRegex) {
+      out.push(ch);
+      i += 1;
+      let inCharClass = false;
+      while (i < len) {
+        const c = source[i];
+        out.push(c);
+        i += 1;
+        if (c === '\\' && i < len) {
+          out.push(source[i]);
+          i += 1;
+          continue;
+        }
+        if (c === '[') {
+          inCharClass = true;
+        } else if (c === ']') {
+          inCharClass = false;
+        } else if (c === '/' && !inCharClass) {
+          break;
+        } else if (c === '\n' || c === '\r') {
+          break;
+        }
+      }
+      canStartRegex = false;
+      continue;
+    }
+
+    if (ch === '{' && templateBraceDepths.length > 0) {
+      templateBraceDepths[templateBraceDepths.length - 1] += 1;
+      out.push(ch);
+      i += 1;
+      canStartRegex = true;
+      continue;
+    }
+
+    if (ch === '}' && templateBraceDepths.length > 0) {
+      templateBraceDepths[templateBraceDepths.length - 1] -= 1;
+      out.push(ch);
+      i += 1;
+      canStartRegex = false;
+      continue;
+    }
+
+    if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+      out.push(ch, next);
+      i += 2;
+      continue;
+    }
+
+    if (isIdentStart(ch)) {
+      const start = i;
+      out.push(ch);
+      i += 1;
+      while (i < len && isIdentPart(source[i])) {
+        out.push(source[i]);
+        i += 1;
+      }
+      const word = source.slice(start, i);
+      canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
+      continue;
+    }
+
+    if (
+      ch === ' ' ||
+      ch === '\t' ||
+      ch === '\n' ||
+      ch === '\r' ||
+      ch === '\f' ||
+      ch === '\v'
+    ) {
+      out.push(ch);
+      i += 1;
+      continue;
+    }
+
+    out.push(ch);
+    i += 1;
+    canStartRegex = REGEX_PRECEDING_PUNCT.has(ch);
+  }
+
+  return out.join('');
+}
 
 function escapeRegex(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -337,18 +595,24 @@ function walkAndScan(rootDir, realRoot, currentDir, errors) {
       }
     }
 
-    if (isCodeGuardTarget(relPath)) {
-      for (const rule of CODE_SAFETY_RULES) {
-        if (rule.regex.test(text)) {
-          errors.push(`${rule.name} forbidden in ${relPath}`);
+    const checkCodeSafety = isCodeGuardTarget(relPath);
+    const checkDecimalEngine = isDecimalEngineTarget(relPath);
+    if (checkCodeSafety || checkDecimalEngine) {
+      const strippedCode = stripJsComments(text);
+
+      if (checkCodeSafety) {
+        for (const rule of CODE_SAFETY_RULES) {
+          if (rule.regex.test(strippedCode)) {
+            errors.push(`${rule.name} forbidden in ${relPath}`);
+          }
         }
       }
-    }
 
-    if (isDecimalEngineTarget(relPath)) {
-      for (const rule of DECIMAL_ENGINE_RULES) {
-        if (rule.regex.test(text)) {
-          errors.push(`${rule.name} forbidden in ${relPath}`);
+      if (checkDecimalEngine) {
+        for (const rule of DECIMAL_ENGINE_RULES) {
+          if (rule.regex.test(strippedCode)) {
+            errors.push(`${rule.name} forbidden in ${relPath}`);
+          }
         }
       }
     }

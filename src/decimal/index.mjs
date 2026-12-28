@@ -4,6 +4,7 @@ export {
   INCOMPLETE_STATE,
   OK_STATE,
   incompleteResult,
+  isDecimalResult,
   isIncomplete,
   okResult,
   tryDecimal,

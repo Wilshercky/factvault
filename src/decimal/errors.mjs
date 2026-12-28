@@ -1,6 +1,9 @@
 export const INCOMPLETE_STATE = 'INCOMPLETE';
 export const OK_STATE = 'OK';
 
+const DECIMAL_RESULT_BRAND = Symbol('factvault.DecimalResult');
+const DECIMAL_RESULT_INSTANCES = new WeakSet();
+
 export const DECIMAL_ERROR_CODES = Object.freeze({
   NUMBER_NOT_ALLOWED: 'NUMBER_NOT_ALLOWED',
   INVALID_TYPE: 'INVALID_TYPE',
@@ -34,20 +37,47 @@ export class DecimalError extends Error {
 }
 
 export function okResult(value) {
-  return Object.freeze({
+  const result = {
     ok: true,
     state: OK_STATE,
     value,
+  };
+  Object.defineProperty(result, DECIMAL_RESULT_BRAND, {
+    value: true,
+    enumerable: false,
+    writable: false,
+    configurable: false,
   });
+  Object.freeze(result);
+  DECIMAL_RESULT_INSTANCES.add(result);
+  return result;
 }
 
 export function incompleteResult(code, message) {
-  return Object.freeze({
+  const result = {
     ok: false,
     state: INCOMPLETE_STATE,
     code,
     message,
+  };
+  Object.defineProperty(result, DECIMAL_RESULT_BRAND, {
+    value: true,
+    enumerable: false,
+    writable: false,
+    configurable: false,
   });
+  Object.freeze(result);
+  DECIMAL_RESULT_INSTANCES.add(result);
+  return result;
+}
+
+export function isDecimalResult(value) {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    DECIMAL_RESULT_INSTANCES.has(value) &&
+    value[DECIMAL_RESULT_BRAND] === true
+  );
 }
 
 export function isIncomplete(result) {
@@ -61,14 +91,20 @@ export function isIncomplete(result) {
 
 /**
  * Evaluates a decimal computation and converts any DecimalError into a frozen
- * INCOMPLETE result. Non-DecimalError exceptions are rethrown untouched.
+ * INCOMPLETE result. Branded DecimalResult envelopes (from div/round/etc.)
+ * propagate directly without double-wrapping or masking INCOMPLETE states.
+ * Non-DecimalError exceptions are rethrown untouched.
  */
 export function tryDecimal(fn) {
   if (typeof fn !== 'function') {
     throw new TypeError('tryDecimal expects a function');
   }
   try {
-    return okResult(fn());
+    const value = fn();
+    if (isDecimalResult(value)) {
+      return value;
+    }
+    return okResult(value);
   } catch (err) {
     if (err instanceof DecimalError) {
       return incompleteResult(err.code, err.message);

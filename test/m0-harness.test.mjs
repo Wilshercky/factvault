@@ -266,46 +266,66 @@ test('CLI supports --help, -h, --version, -v and rejects unknown flags/commands'
 });
 
 test('runGuard fails closed on IEEE-754 float coercion inside src/decimal/', (t) => {
-  const tmpDir = createValidFixture(t);
-  fs.mkdirSync(path.join(tmpDir, 'src', 'decimal'), { recursive: true });
-  const badParseFloat = 'export const x = parse' + 'Float("0.1");\n';
-  const badNumberCall = 'export const y = Num' + 'ber("0.1");\n';
-  const badNewNumber = 'export const z = new Num' + 'ber(1);\n';
-  const badMathPow = 'export const p = Math.' + 'pow(10, 2);\n';
-  fs.writeFileSync(
-    path.join(tmpDir, 'src', 'decimal', 'bad-float.mjs'),
-    badParseFloat
-  );
-  fs.writeFileSync(
-    path.join(tmpDir, 'src', 'decimal', 'bad-number.mjs'),
-    badNumberCall
-  );
-  fs.writeFileSync(
-    path.join(tmpDir, 'src', 'decimal', 'bad-new-number.mjs'),
-    badNewNumber
-  );
-  fs.writeFileSync(
-    path.join(tmpDir, 'src', 'decimal', 'bad-pow.mjs'),
-    badMathPow
-  );
+  const num = 'Num' + 'ber';
+  const pf = 'parse' + 'Float';
+  const badSnippets = [
+    ['bare-parsefloat.mjs', `export const x = ${pf}("0.1");\n`],
+    ['spaced-parsefloat.mjs', `export const x = ${pf} ("0.1");\n`],
+    ['global-parsefloat.mjs', `export const x = globalThis.${pf}("0.1");\n`],
+    ['number-parsefloat.mjs', `export const x = ${num}.${pf}("0.1");\n`],
+    ['bracket-parsefloat.mjs', `export const x = globalThis['${pf}']("0.1");\n`],
+    ['bare-number.mjs', `export const y = ${num}("0.1");\n`],
+    ['optional-number.mjs', `export const y = ${num}?.("0.1");\n`],
+    ['new-number.mjs', `export const z = new ${num}(1);\n`],
+    ['global-number.mjs', `export const y = globalThis.${num}(x);\n`],
+    ['global-spaced-number.mjs', `export const y = globalThis . ${num} (x);\n`],
+    ['global-alias-number.mjs', `const fn = globalThis.${num}; export const y = fn(x);\n`],
+    ['string-comment-evasion.mjs', `const s = "/*"; export const y = globalThis.${num}(x); // */\n`],
+    ['regex-comment-evasion.mjs', `const r = /\\/\\*/; export const y = globalThis.${num}(x); // */\n`],
+    ['window-number.mjs', `export const y = window . ${num} (x);\n`],
+    ['self-number.mjs', `export const y = self . ${num} (x);\n`],
+    ['bracket-number-single.mjs', `export const y = globalThis['${num}'](x);\n`],
+    ['bracket-number-double.mjs', `export const y = globalThis [ "${num}" ] (x);\n`],
+    ['call-number.mjs', `export const y = ${num}.call(null, x);\n`],
+    ['apply-number.mjs', `export const y = ${num} . apply (null, [x]);\n`],
+    ['bind-number.mjs', `export const y = ${num} . bind (null);\n`],
+    ['template-interp-number.mjs', `export const y = \`\${/* ok */ globalThis.${num}(x)}\`;\n`],
+    ['bare-pow.mjs', 'export const p = Math.' + 'pow(10, 2);\n'],
+    ['spaced-pow.mjs', 'export const p = Math . ' + 'pow (10, 2);\n'],
+    ['optional-pow.mjs', 'export const p = Math?.pow(10, 2);\n'],
+    ['global-pow.mjs', 'export const p = globalThis.Math.' + 'pow(10, 2);\n'],
+    ['bracket-pow.mjs', "export const p = Math['" + "pow'](10, 2);\n"],
+  ];
 
-  const result = runGuard(tmpDir);
-  assert.equal(result.ok, false);
-  assert.ok(result.errors.some((e) => e.includes('src/decimal/bad-float.mjs')));
-  assert.ok(result.errors.some((e) => e.includes('src/decimal/bad-number.mjs')));
-  assert.ok(
-    result.errors.some((e) => e.includes('src/decimal/bad-new-number.mjs'))
-  );
-  assert.ok(result.errors.some((e) => e.includes('src/decimal/bad-pow.mjs')));
+  for (const [filename, code] of badSnippets) {
+    const tmpDir = createValidFixture(t);
+    fs.mkdirSync(path.join(tmpDir, 'src', 'decimal'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'src', 'decimal', filename), code);
+
+    const result = runGuard(tmpDir);
+    assert.equal(result.ok, false, `Expected guard to fail for ${filename}`);
+    assert.ok(
+      result.errors.some((e) => e.includes(`src/decimal/${filename}`)),
+      `Expected error mentioning src/decimal/${filename}, got: ${result.errors.join('; ')}`
+    );
+  }
 });
 
-test('runGuard allows Number.isInteger scale metadata guard inside src/decimal/', (t) => {
+test('runGuard ignores JS comments for code bans while keeping safe Number helpers allowed', (t) => {
   const tmpDir = createValidFixture(t);
   fs.mkdirSync(path.join(tmpDir, 'src', 'decimal'), { recursive: true });
-  fs.writeFileSync(
-    path.join(tmpDir, 'src', 'decimal', 'ok-meta.mjs'),
-    'export function isValidScale(s) { return typeof s === "number" && Number.isInteger(s) && s >= 0; }\n'
-  );
+  const num = 'Num' + 'ber';
+  const pf = 'parse' + 'Float';
+  const content = [
+    `// Never call ${num}(x), ${pf}(x), or Math.pow(10, 2)`,
+    `/* ${num}(x) Math . pow(10, 2) ev` + `al("1") new Func` + `tion("1") */`,
+    'export function isValidScale(s) {',
+    '  return typeof s === "number" && Number.isInteger(s) && Number.isSafeInteger(s) && !Number.isNaN(s) && Number.isFinite(s) && s <= Number.MAX_SAFE_INTEGER;',
+    '}',
+    'export const slashRegex = /https?:\\/\\//;',
+    '',
+  ].join('\n');
+  fs.writeFileSync(path.join(tmpDir, 'src', 'decimal', 'check.mjs'), content);
 
   const result = runGuard(tmpDir);
   assert.equal(
@@ -313,4 +333,20 @@ test('runGuard allows Number.isInteger scale metadata guard inside src/decimal/'
     true,
     `Unexpected guard errors: ${result.errors.join('; ')}`
   );
+});
+
+test('runGuard still fails closed on secrets and local paths hidden inside JS comments', (t) => {
+  const tmpDir = createValidFixture(t);
+  fs.mkdirSync(path.join(tmpDir, 'src', 'decimal'), { recursive: true });
+  const syntheticToken = 'gh' + 'p_' + 'b'.repeat(36);
+  const syntheticLeak = '/Us' + 'ers/example/private.txt';
+  fs.writeFileSync(
+    path.join(tmpDir, 'src', 'decimal', 'comment-leak.mjs'),
+    `// secret: ${syntheticToken}\n/* path: ${syntheticLeak} */\nexport const ok = 1n;\n`
+  );
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.includes('GitHub')));
+  assert.ok(result.errors.some((e) => e.includes('home path leak')));
 });

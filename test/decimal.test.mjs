@@ -21,6 +21,7 @@ import {
   fromBigInt,
   incompleteResult,
   isDecimal,
+  isDecimalResult,
   isIncomplete,
   isNegative,
   isPositive,
@@ -703,17 +704,52 @@ test('immutability, private brand forgery defense, and implicit coercion protect
   assert.equal(JSON.stringify({ amount: val }), '{"amount":"42.50"}');
 });
 
-test('tryDecimal, okResult, incompleteResult, and isIncomplete contracts', () => {
+test('tryDecimal, okResult, incompleteResult, isDecimalResult, and isIncomplete contracts', () => {
   const ok = tryDecimal(() => add(d('0.1'), d('0.2')));
   assertOkDecimal(ok, '0.3', 1);
+  assert.equal(isDecimalResult(ok), true);
 
+  // Branded INCOMPLETE results from div and round propagate without masking
+  const divByZero = tryDecimal(() =>
+    div(d('1'), d('-0.00'), { scale: 2, rounding: ROUNDING_MODES.HALF_EVEN })
+  );
+  assertIncompleteCode(divByZero, DECIMAL_ERROR_CODES.DIVISION_BY_ZERO);
+  assert.equal(isDecimalResult(divByZero), true);
+
+  const badRound = tryDecimal(() => round(d('1'), {}));
+  assertIncompleteCode(badRound, DECIMAL_ERROR_CODES.INVALID_SCALE);
+  assert.equal(isDecimalResult(badRound), true);
+
+  // Branded OK results from div and round propagate without double-wrapping
+  const okDiv = tryDecimal(() =>
+    div(d('1'), d('2'), { scale: 2, rounding: ROUNDING_MODES.HALF_EVEN })
+  );
+  assertOkDecimal(okDiv, '0.50', 2);
+  assert.equal(isDecimalResult(okDiv), true);
+
+  const okRound = tryDecimal(() =>
+    round(d('1.235'), { scale: 2, rounding: ROUNDING_MODES.HALF_EVEN })
+  );
+  assertOkDecimal(okRound, '1.24', 2);
+  assert.equal(isDecimalResult(okRound), true);
+
+  // Thrown DecimalErrors are converted to branded INCOMPLETE results
   const errNum = tryDecimal(() => parseDecimal(0.1));
   assertIncompleteCode(errNum, DECIMAL_ERROR_CODES.NUMBER_NOT_ALLOWED);
+  assert.equal(isDecimalResult(errNum), true);
 
   const errSyntax = tryDecimal(() => parseDecimal('1e5'));
   assertIncompleteCode(errSyntax, DECIMAL_ERROR_CODES.INVALID_SYNTAX);
+  assert.equal(isDecimalResult(errSyntax), true);
 
-  // Non-DecimalError programming bugs are rethrown
+  // Non-DecimalError programming bugs are rethrown untouched
+  assert.throws(
+    () =>
+      tryDecimal(() => {
+        throw new TypeError('boom');
+      }),
+    TypeError
+  );
   assert.throws(
     () =>
       tryDecimal(() => {
@@ -723,9 +759,10 @@ test('tryDecimal, okResult, incompleteResult, and isIncomplete contracts', () =>
   );
   assert.throws(() => tryDecimal('not-a-function'), TypeError);
 
-  // Result helpers
+  // Result helpers and brand forgery defense
   const rOk = okResult(d('1'));
   assert.equal(Object.isFrozen(rOk), true);
+  assert.equal(isDecimalResult(rOk), true);
   assert.equal(isIncomplete(rOk), false);
 
   const rInc = incompleteResult(
@@ -733,7 +770,35 @@ test('tryDecimal, okResult, incompleteResult, and isIncomplete contracts', () =>
     'Division by zero'
   );
   assert.equal(Object.isFrozen(rInc), true);
+  assert.equal(isDecimalResult(rInc), true);
   assert.equal(isIncomplete(rInc), true);
+
+  const forgedPlain = { ok: false, state: INCOMPLETE_STATE };
+  assert.equal(isDecimalResult(forgedPlain), false);
+  const wrappedForged = tryDecimal(() => forgedPlain);
+  assert.equal(isDecimalResult(wrappedForged), true);
+  assert.equal(wrappedForged.ok, true);
+  assert.equal(wrappedForged.state, OK_STATE);
+  assert.equal(wrappedForged.value, forgedPlain);
+
+  // Stealing own Symbol property still fails WeakSet check
+  const resultSymbols = Object.getOwnPropertySymbols(rInc);
+  assert.equal(resultSymbols.length, 1);
+  const forgedWithSymbol = Object.freeze({
+    ok: false,
+    state: INCOMPLETE_STATE,
+    code: DECIMAL_ERROR_CODES.DIVISION_BY_ZERO,
+    message: 'forged',
+    [resultSymbols[0]]: true,
+  });
+  assert.equal(isDecimalResult(forgedWithSymbol), false);
+  const wrappedForgedSym = tryDecimal(() => forgedWithSymbol);
+  assert.equal(wrappedForgedSym.ok, true);
+  assert.equal(wrappedForgedSym.value, forgedWithSymbol);
+
+  assert.equal(isDecimalResult(null), false);
+  assert.equal(isDecimalResult(undefined), false);
+  assert.equal(isDecimalResult('INCOMPLETE'), false);
 
   assert.equal(isIncomplete(null), false);
   assert.equal(isIncomplete(undefined), false);
