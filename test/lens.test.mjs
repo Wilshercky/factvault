@@ -1273,3 +1273,143 @@ test('C1: omitted --ref and --note exit 1 consistently in both text and --json m
   assert.equal(breachJson.status, 1);
   assert.equal(JSON.parse(breachJson.stdout).code, 'MISSING_REQUIRED_OPTION');
 });
+
+// --- Round-2 Blind Review Regression Tests (B4.1) ---
+
+test('B4.1: unhashable active check (65 nested arrays -> TAMPER_OR_UNAPPROVED with spec_hash: null) replaces stale PASS cleanly and passes lint', (t) => {
+  const vault = copyFixtureVault(t);
+  const acmeLensPath = path.join(vault, 'lens/entities/acme-corp.md');
+  const acmeChecksPath = path.join(vault, 'checks/acme-corp.checks.json');
+
+  // Step 1: Run check + render-lens -> renders PASS for acme-net-debt-ratio
+  assert.equal(runCli(['check', vault, '--as-of', '2026-12-28']).status, 0);
+  assert.equal(runCli(['render-lens', vault]).status, 0);
+  const acmePassMd = fs.readFileSync(acmeLensPath, 'utf8');
+  assert.match(
+    acmePassMd,
+    new RegExp(
+      '\\| `acme-net-debt-ratio` \\|.*\\| `active` \\| `PASS` \\| `2\\.00000000` \\| `<= 3\\.00` \\|'
+    )
+  );
+  const passOutside = extractOutsideMarkers(acmePassMd);
+
+  // Step 2: Add metadata field with 65 nested arrays to active acme-net-debt-ratio spec (exceeds canonical JSON depth limit)
+  let deeplyNested = ['leaf'];
+  for (let i = 0; i < 65; i += 1) {
+    deeplyNested = [deeplyNested];
+  }
+  const acmeChecksDoc = readJson(acmeChecksPath);
+  acmeChecksDoc.checks[0].metadata = deeplyNested;
+  writeJson(acmeChecksPath, acmeChecksDoc);
+
+  // Step 3: Rerun check (emits TAMPER_OR_UNAPPROVED, UNHASHABLE_CHECK_SPEC, spec_hash: null) and lint (exits 0)
+  const chkTamper = runCli(['check', vault, '--as-of', '2026-12-28', '--json']);
+  assert.equal(chkTamper.status, 1);
+  const chkTamperJson = JSON.parse(chkTamper.stdout);
+  const acmeCheckResult = chkTamperJson.results.find((r) => r.check_id === 'acme-net-debt-ratio');
+  assert.equal(acmeCheckResult.state, 'TAMPER_OR_UNAPPROVED');
+  assert.equal(acmeCheckResult.reason_code, 'UNHASHABLE_CHECK_SPEC');
+  assert.equal(acmeCheckResult.spec_hash, null);
+  assert.equal(runCli(['lint', vault]).status, 0);
+
+  // Step 4: Run render-lens -> MUST succeed (exit 0) and replace stale PASS with TAMPER_OR_UNAPPROVED
+  const renderTamper = runCli(['render-lens', vault, '--json']);
+  assert.equal(renderTamper.status, 0, renderTamper.stderr || renderTamper.stdout);
+  const renderTamperJson = JSON.parse(renderTamper.stdout);
+  assert.equal(renderTamperJson.ok, true);
+  assert.deepEqual(renderTamperJson.updated, ['lens/entities/acme-corp.md']);
+
+  const acmeTamperMd = fs.readFileSync(acmeLensPath, 'utf8');
+  const tamperOutside = extractOutsideMarkers(acmeTamperMd);
+  assert.equal(tamperOutside.before, passOutside.before);
+  assert.equal(tamperOutside.after, passOutside.after);
+  assert.match(
+    acmeTamperMd,
+    new RegExp(
+      '\\| `acme-net-debt-ratio` \\|.*\\| `active` \\| `TAMPER_OR_UNAPPROVED` \\| — \\| `<= 3\\.00` \\| — \\| `none` \\|'
+    )
+  );
+  assert.equal(acmeTamperMd.includes('`PASS`'), false, 'Stale PASS must be replaced by TAMPER_OR_UNAPPROVED');
+
+  // Step 5: Post-render lint MUST exit 0
+  assert.equal(runCli(['lint', vault]).status, 0);
+
+  // Step 6: Reverted/reapproved control — removing 65-nested-array metadata while last-run.json still holds
+  // TAMPER_OR_UNAPPROVED + spec_hash: null renders NOT_EVALUATED (never stale PASS)
+  delete acmeChecksDoc.checks[0].metadata;
+  writeJson(acmeChecksPath, acmeChecksDoc);
+
+  const renderReverted = runCli(['render-lens', vault, '--json']);
+  assert.equal(renderReverted.status, 0, renderReverted.stderr || renderReverted.stdout);
+  const acmeRevertedMd = fs.readFileSync(acmeLensPath, 'utf8');
+  assert.match(
+    acmeRevertedMd,
+    new RegExp(
+      '\\| `acme-net-debt-ratio` \\|.*\\| `active` \\| `NOT_EVALUATED` \\| — \\| `<= 3\\.00` \\| `primary_xbrl` \\| `none` \\|'
+    )
+  );
+  assert.equal(acmeRevertedMd.includes('`PASS`'), false);
+  assert.equal(runCli(['lint', vault]).status, 0);
+});
+
+test('B4.1 negative controls: spec_hash null on non-TAMPER states and omitted spec_hash on TAMPER still fail closed with zero writes', (t) => {
+  for (const state of ['PASS', 'BREACH', 'STALE', 'INCOMPLETE']) {
+    const vault = copyFixtureVault(t);
+    const acmePath = path.join(vault, 'lens/entities/acme-corp.md');
+    const nordicPath = path.join(vault, 'lens/entities/nordic-ind.md');
+    const acmeBefore = fs.readFileSync(acmePath, 'utf8');
+    const nordicBefore = fs.readFileSync(nordicPath, 'utf8');
+
+    writeJson(path.join(vault, 'state/last-run.json'), {
+      schema_version: 1,
+      ran_at: '2026-12-28T00:00:00Z',
+      as_of: '2026-12-28',
+      results: [
+        {
+          check_id: 'acme-net-debt-ratio',
+          entity_id: 'acme-corp',
+          state,
+          spec_hash: null,
+          evaluated_value: state === 'INCOMPLETE' ? null : '2.00000000',
+        },
+      ],
+    });
+
+    const cli = runCli(['render-lens', vault, '--json']);
+    assert.equal(cli.status, 1, `Expected exit 1 for spec_hash: null with state ${state}`);
+    const parsed = JSON.parse(cli.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.code, 'UNBOUND_LAST_RUN_RESULT');
+    assert.equal(fs.readFileSync(acmePath, 'utf8'), acmeBefore);
+    assert.equal(fs.readFileSync(nordicPath, 'utf8'), nordicBefore);
+  }
+
+  // Omitted spec_hash even on TAMPER_OR_UNAPPROVED must still fail closed
+  const vOmittedTamper = copyFixtureVault(t);
+  const acmePath = path.join(vOmittedTamper, 'lens/entities/acme-corp.md');
+  const nordicPath = path.join(vOmittedTamper, 'lens/entities/nordic-ind.md');
+  const acmeBefore = fs.readFileSync(acmePath, 'utf8');
+  const nordicBefore = fs.readFileSync(nordicPath, 'utf8');
+
+  writeJson(path.join(vOmittedTamper, 'state/last-run.json'), {
+    schema_version: 1,
+    ran_at: '2026-12-28T00:00:00Z',
+    as_of: '2026-12-28',
+    results: [
+      {
+        check_id: 'acme-net-debt-ratio',
+        entity_id: 'acme-corp',
+        state: 'TAMPER_OR_UNAPPROVED',
+        evaluated_value: null,
+      },
+    ],
+  });
+
+  const cliOmitted = runCli(['render-lens', vOmittedTamper, '--json']);
+  assert.equal(cliOmitted.status, 1);
+  const parsedOmitted = JSON.parse(cliOmitted.stdout);
+  assert.equal(parsedOmitted.ok, false);
+  assert.equal(parsedOmitted.code, 'UNBOUND_LAST_RUN_RESULT');
+  assert.equal(fs.readFileSync(acmePath, 'utf8'), acmeBefore);
+  assert.equal(fs.readFileSync(nordicPath, 'utf8'), nordicBefore);
+});

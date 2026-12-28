@@ -60,22 +60,27 @@ function containsNul(value) {
   return typeof value === 'string' && value.includes('\0');
 }
 
-function findNulInValue(value, fieldPath) {
-  if (typeof value === 'string') {
-    return value.includes('\0') ? fieldPath : null;
-  }
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      const hit = findNulInValue(value[i], `${fieldPath}[${i}]`);
-      if (hit !== null) return hit;
+function findNulInValue(rootValue, rootPath) {
+  const stack = [{ value: rootValue, path: rootPath }];
+  while (stack.length > 0) {
+    const { value, path: fieldPath } = stack.pop();
+    if (typeof value === 'string') {
+      if (value.includes('\0')) return fieldPath;
+      continue;
     }
-    return null;
-  }
-  if (isPlainObject(value)) {
-    for (const key of Object.keys(value)) {
-      if (key.includes('\0')) return `${fieldPath}.<key>`;
-      const hit = findNulInValue(value[key], `${fieldPath}.${key}`);
-      if (hit !== null) return hit;
+    if (Array.isArray(value)) {
+      for (let i = value.length - 1; i >= 0; i -= 1) {
+        stack.push({ value: value[i], path: `${fieldPath}[${i}]` });
+      }
+      continue;
+    }
+    if (isPlainObject(value)) {
+      const keys = Object.keys(value);
+      for (let i = keys.length - 1; i >= 0; i -= 1) {
+        const key = keys[i];
+        if (key.includes('\0')) return `${fieldPath}.<key>`;
+        stack.push({ value: value[key], path: `${fieldPath}.${key}` });
+      }
     }
   }
   return null;
@@ -743,11 +748,20 @@ function validateLastRunExtras(doc) {
     }
     seenCheckIds.add(entry.check_id);
 
-    if (typeof entry.spec_hash !== 'string' || !SHA256_HEX_REGEX.test(entry.spec_hash)) {
+    const hasOwnSpecHash = Object.hasOwn(entry, 'spec_hash');
+    const isExplicitNullTamper =
+      hasOwnSpecHash &&
+      entry.spec_hash === null &&
+      entry.state === 'TAMPER_OR_UNAPPROVED';
+    const isValidSha256Hash =
+      hasOwnSpecHash &&
+      typeof entry.spec_hash === 'string' &&
+      SHA256_HEX_REGEX.test(entry.spec_hash);
+    if (!isValidSha256Hash && !isExplicitNullTamper) {
       return {
         ok: false,
         code: 'UNBOUND_LAST_RUN_RESULT',
-        message: `${STATE_FILES.LAST_RUN}: results[${i}] (${entry.check_id}) must carry a valid 64-character lowercase SHA-256 spec_hash`,
+        message: `${STATE_FILES.LAST_RUN}: results[${i}] (${entry.check_id}) must carry a valid 64-character lowercase SHA-256 spec_hash (explicit null is permitted only for TAMPER_OR_UNAPPROVED)`,
       };
     }
 
