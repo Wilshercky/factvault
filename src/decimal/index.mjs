@@ -1,0 +1,33 @@
+export {
+  DECIMAL_ERROR_CODES,
+  DecimalError,
+  INCOMPLETE_STATE,
+  OK_STATE,
+  incompleteResult,
+  isIncomplete,
+  okResult,
+  tryDecimal,
+} from './errors.mjs';
+
+export {
+  MAX_DIGITS,
+  MAX_INPUT_LENGTH,
+  MAX_SCALE,
+  ROUNDING_MODES,
+  abs,
+  add,
+  compare,
+  div,
+  equals,
+  format,
+  fromBigInt,
+  isDecimal,
+  isNegative,
+  isPositive,
+  isZero,
+  mul,
+  neg,
+  parseDecimal,
+  round,
+  sub,
+} from './decimal.mjs';

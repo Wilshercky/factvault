@@ -7,6 +7,10 @@
   "engines": {
     "node": ">=22.0.0"
   },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./decimal": "./src/decimal/index.mjs"
+  },
   "bin": {
     "factvault": "./bin/factvault.mjs"
   },

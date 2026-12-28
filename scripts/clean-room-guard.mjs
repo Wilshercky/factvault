@@ -114,6 +114,21 @@ const CODE_SAFETY_RULES = [
   },
 ];
 
+const DECIMAL_ENGINE_RULES = [
+  {
+    name: 'IEEE-754 parseFloat call',
+    regex: new RegExp('\\bparse' + 'Float\\s*\\('),
+  },
+  {
+    name: 'IEEE-754 Number() coercion call',
+    regex: new RegExp('(?<!\\.)\\bNum' + 'ber\\s*\\('),
+  },
+  {
+    name: 'IEEE-754 Math.pow call',
+    regex: new RegExp('\\bMath\\.' + 'pow\\s*\\('),
+  },
+];
+
 function escapeRegex(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -138,6 +153,17 @@ function isCodeGuardTarget(relPath) {
     relPath.startsWith('bin/') ||
     relPath.startsWith('test/');
   if (!inRuntimeDir) {
+    return false;
+  }
+  return (
+    relPath.endsWith('.mjs') ||
+    relPath.endsWith('.js') ||
+    relPath.endsWith('.cjs')
+  );
+}
+
+function isDecimalEngineTarget(relPath) {
+  if (!relPath.startsWith('src/decimal/')) {
     return false;
   }
   return (
@@ -313,6 +339,14 @@ function walkAndScan(rootDir, realRoot, currentDir, errors) {
 
     if (isCodeGuardTarget(relPath)) {
       for (const rule of CODE_SAFETY_RULES) {
+        if (rule.regex.test(text)) {
+          errors.push(`${rule.name} forbidden in ${relPath}`);
+        }
+      }
+    }
+
+    if (isDecimalEngineTarget(relPath)) {
+      for (const rule of DECIMAL_ENGINE_RULES) {
         if (rule.regex.test(text)) {
           errors.push(`${rule.name} forbidden in ${relPath}`);
         }

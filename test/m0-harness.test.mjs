@@ -264,3 +264,53 @@ test('CLI supports --help, -h, --version, -v and rejects unknown flags/commands'
   assert.notEqual(noArgsRes.status, 0);
   assert.match(noArgsRes.stderr, /--help/);
 });
+
+test('runGuard fails closed on IEEE-754 float coercion inside src/decimal/', (t) => {
+  const tmpDir = createValidFixture(t);
+  fs.mkdirSync(path.join(tmpDir, 'src', 'decimal'), { recursive: true });
+  const badParseFloat = 'export const x = parse' + 'Float("0.1");\n';
+  const badNumberCall = 'export const y = Num' + 'ber("0.1");\n';
+  const badNewNumber = 'export const z = new Num' + 'ber(1);\n';
+  const badMathPow = 'export const p = Math.' + 'pow(10, 2);\n';
+  fs.writeFileSync(
+    path.join(tmpDir, 'src', 'decimal', 'bad-float.mjs'),
+    badParseFloat
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, 'src', 'decimal', 'bad-number.mjs'),
+    badNumberCall
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, 'src', 'decimal', 'bad-new-number.mjs'),
+    badNewNumber
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, 'src', 'decimal', 'bad-pow.mjs'),
+    badMathPow
+  );
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.includes('src/decimal/bad-float.mjs')));
+  assert.ok(result.errors.some((e) => e.includes('src/decimal/bad-number.mjs')));
+  assert.ok(
+    result.errors.some((e) => e.includes('src/decimal/bad-new-number.mjs'))
+  );
+  assert.ok(result.errors.some((e) => e.includes('src/decimal/bad-pow.mjs')));
+});
+
+test('runGuard allows Number.isInteger scale metadata guard inside src/decimal/', (t) => {
+  const tmpDir = createValidFixture(t);
+  fs.mkdirSync(path.join(tmpDir, 'src', 'decimal'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpDir, 'src', 'decimal', 'ok-meta.mjs'),
+    'export function isValidScale(s) { return typeof s === "number" && Number.isInteger(s) && s >= 0; }\n'
+  );
+
+  const result = runGuard(tmpDir);
+  assert.equal(
+    result.ok,
+    true,
+    `Unexpected guard errors: ${result.errors.join('; ')}`
+  );
+});
