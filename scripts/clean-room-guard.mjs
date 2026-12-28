@@ -136,6 +136,18 @@ const FORBIDDEN_DECIMAL_LITERAL_KEYS = new Set([
 
 const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
+const FOR_START_OPERATOR_KEYWORDS = new Set([
+  'typeof',
+  'void',
+  'delete',
+  'await',
+  'yield',
+  'throw',
+  'return',
+  'function',
+  'class',
+]);
+
 const EXPRESSION_KEYWORDS = new Set([
   'return',
   'throw',
@@ -497,20 +509,40 @@ function scanJs(source) {
   const braceStack = [];
   const pendingBodyStack = [];
 
-  function getActiveForHeader() {
+  function getTopForHeaderAtExactDepth() {
     if (parenStack.length === 0) {
       return null;
     }
     const top = parenStack[parenStack.length - 1];
     if (
       top.isForHeader &&
-      !top.seenForSeparator &&
       braceStack.length === top.braceDepth &&
-      bracketDepth === top.bracketDepth
+      bracketDepth === top.bracketDepth &&
+      parenStack.length === top.parenDepth
     ) {
       return top;
     }
     return null;
+  }
+
+  function maybeRestoreForHeaderContainer() {
+    const top = getTopForHeaderAtExactDepth();
+    if (top && top.forState === 'in-container') {
+      top.forState = top.pendingContainerTarget;
+      top.pendingContainerTarget = null;
+    }
+  }
+
+  function failForHeaderIfActive() {
+    const top = getTopForHeaderAtExactDepth();
+    if (
+      top &&
+      top.forState !== 'in-container' &&
+      top.forState !== 'done' &&
+      top.forState !== 'not-for-of'
+    ) {
+      top.forState = 'not-for-of';
+    }
   }
 
   if (len >= 2 && source[0] === '#' && source[1] === '!') {
@@ -561,6 +593,7 @@ function scanJs(source) {
           value: raw,
           isNoSub: startCh === '`',
         });
+        failForHeaderIfActive();
         expectRegex = false;
         atStatementStart = false;
         asyncAtStatementStart = null;
@@ -570,6 +603,7 @@ function scanJs(source) {
     lexerErrors.push('Unterminated template literal');
     const raw = source.slice(start, i);
     tokens.push({ type: 'template', value: raw, isNoSub: false });
+    failForHeaderIfActive();
     expectRegex = false;
     atStatementStart = false;
     asyncAtStatementStart = null;
@@ -654,6 +688,7 @@ function scanJs(source) {
         lexerErrors.push('Unterminated string literal');
       }
       tokens.push({ type: 'string', value: source.slice(start, i) });
+      failForHeaderIfActive();
       expectRegex = false;
       atStatementStart = false;
       asyncAtStatementStart = null;
@@ -669,6 +704,8 @@ function scanJs(source) {
     ) {
       if (ch === '}') {
         braceStack.pop();
+      } else {
+        failForHeaderIfActive();
       }
       scanTemplateChunk(ch);
       return;
@@ -719,6 +756,7 @@ function scanJs(source) {
         lexerErrors.push('Unterminated regex literal');
       }
       tokens.push({ type: 'regex', value: source.slice(start, i) });
+      failForHeaderIfActive();
       expectRegex = false;
       atStatementStart = false;
       asyncAtStatementStart = null;
@@ -776,10 +814,77 @@ function scanJs(source) {
         i += 1;
       }
       tokens.push({ type: 'number', value: source.slice(start, i) });
+      failForHeaderIfActive();
       expectRegex = false;
       atStatementStart = false;
       asyncAtStatementStart = null;
       return;
+    }
+
+    // Private identifier (#foo)
+    if (ch === '#' && i + 1 < len) {
+      const afterHashCp = readCodePoint(source, i + 1);
+      if (
+        isIdentStartChar(afterHashCp.char) ||
+        (source[i + 1] === '\\' && source[i + 2] === 'u')
+      ) {
+        out.push('#');
+        i += 1;
+        let decodedPriv = '#';
+        let isFirstPriv = true;
+        let privFailed = false;
+        while (i < len) {
+          if (source[i] === '\\' && source[i + 1] === 'u') {
+            const esc = readIdentUnicodeEscape(source, i, isFirstPriv);
+            if (!esc.ok) {
+              lexerErrors.push(esc.reason);
+              out.push('\\', 'u');
+              i += 2;
+              privFailed = true;
+              break;
+            }
+            for (let k = i; k < esc.endIndex; k += 1) {
+              out.push(source[k]);
+            }
+            decodedPriv += esc.decoded;
+            i = esc.endIndex;
+            isFirstPriv = false;
+            continue;
+          }
+          const cp = readCodePoint(source, i);
+          const matches = isFirstPriv
+            ? isIdentStartChar(cp.char)
+            : isIdentPartChar(cp.char);
+          if (!matches) {
+            break;
+          }
+          for (let k = 0; k < cp.length; k += 1) {
+            out.push(source[i + k]);
+          }
+          decodedPriv += cp.char;
+          i += cp.length;
+          isFirstPriv = false;
+        }
+        if (!privFailed) {
+          tokens.push({ type: 'private-identifier', value: decodedPriv });
+          const topFor = getTopForHeaderAtExactDepth();
+          if (topFor) {
+            if (topFor.forState === 'lhs-member') {
+              topFor.forState = 'lhs-complete';
+            } else if (
+              topFor.forState !== 'in-container' &&
+              topFor.forState !== 'done' &&
+              topFor.forState !== 'not-for-of'
+            ) {
+              topFor.forState = 'not-for-of';
+            }
+          }
+        }
+        expectRegex = false;
+        atStatementStart = false;
+        asyncAtStatementStart = null;
+        return;
+      }
     }
 
     // Identifier or keyword (full Unicode code points + \uXXXX / \u{...} escapes)
@@ -830,10 +935,69 @@ function scanJs(source) {
         const prevAsyncStmtStart = asyncAtStatementStart;
         asyncAtStatementStart = null;
 
-        tokens.push({ type: 'identifier', value: decodedIdent });
+        const tok = { type: 'identifier', value: decodedIdent };
+        tokens.push(tok);
+
+        // Advance exact for-header LHS state machine when at top depth of a for header
+        let isForOfSeparator = false;
+        const topFor = getTopForHeaderAtExactDepth();
+        if (topFor) {
+          switch (topFor.forState) {
+            case 'start':
+              if (
+                !isPropertyName &&
+                (decodedIdent === 'var' ||
+                  decodedIdent === 'let' ||
+                  decodedIdent === 'const')
+              ) {
+                topFor.forState = 'decl-binding';
+              } else if (!isPropertyName && decodedIdent === 'new') {
+                topFor.forState = 'lhs-new';
+              } else if (
+                !isPropertyName &&
+                FOR_START_OPERATOR_KEYWORDS.has(decodedIdent)
+              ) {
+                topFor.forState = 'not-for-of';
+              } else {
+                topFor.forState = 'lhs-complete';
+              }
+              break;
+            case 'decl-binding':
+              topFor.forState = 'decl-complete';
+              break;
+            case 'decl-complete':
+              if (!isPropertyName && decodedIdent === 'of') {
+                topFor.forState = 'done';
+                isForOfSeparator = true;
+              } else {
+                topFor.forState = 'not-for-of';
+              }
+              break;
+            case 'lhs-new':
+              topFor.forState = 'lhs-complete';
+              break;
+            case 'lhs-complete':
+              if (!isPropertyName && decodedIdent === 'of') {
+                topFor.forState = 'done';
+                isForOfSeparator = true;
+              } else {
+                topFor.forState = 'not-for-of';
+              }
+              break;
+            case 'lhs-member':
+              topFor.forState = 'lhs-complete';
+              break;
+            default:
+              break;
+          }
+        }
 
         if (isPropertyName) {
           expectRegex = false;
+          atStatementStart = false;
+        } else if (isForOfSeparator) {
+          tok.isForOfSeparator = true;
+          expectRegex = true;
           atStatementStart = false;
         } else if (decodedIdent === 'async') {
           asyncAtStatementStart = atStatementStart;
@@ -868,33 +1032,6 @@ function scanJs(source) {
         } else if (decodedIdent === 'else' || decodedIdent === 'do') {
           expectRegex = true;
           atStatementStart = true;
-        } else if (decodedIdent === 'in') {
-          const activeFor = getActiveForHeader();
-          if (activeFor) {
-            activeFor.seenForSeparator = true;
-          }
-          expectRegex = true;
-          atStatementStart = false;
-        } else if (decodedIdent === 'of') {
-          const activeFor = getActiveForHeader();
-          const prevDisallowsForOf =
-            (prevTok?.type === 'identifier' &&
-              (prevTok.value === 'const' ||
-                prevTok.value === 'let' ||
-                prevTok.value === 'var')) ||
-            (prevTok?.type === 'punctuator' &&
-              (prevTok.value === '(' ||
-                prevTok.value === '.' ||
-                prevTok.value === '?.'));
-          if (activeFor && !prevDisallowsForOf) {
-            activeFor.seenForSeparator = true;
-            tokens[tokens.length - 1].isForOfSeparator = true;
-            expectRegex = true;
-            atStatementStart = false;
-          } else {
-            expectRegex = false;
-            atStatementStart = false;
-          }
         } else if (EXPRESSION_KEYWORDS.has(decodedIdent)) {
           expectRegex = true;
           atStatementStart = false;
@@ -951,7 +1088,25 @@ function scanJs(source) {
     i += punct.length;
     tokens.push({ type: 'punctuator', value: punct });
 
+    const topForBeforePunct = getTopForHeaderAtExactDepth();
+
     if (punct === '(') {
+      if (topForBeforePunct) {
+        if (
+          topForBeforePunct.forState === 'start' ||
+          topForBeforePunct.forState === 'lhs-new' ||
+          topForBeforePunct.forState === 'lhs-complete'
+        ) {
+          topForBeforePunct.forState = 'in-container';
+          topForBeforePunct.pendingContainerTarget = 'lhs-complete';
+        } else if (
+          topForBeforePunct.forState !== 'in-container' &&
+          topForBeforePunct.forState !== 'done' &&
+          topForBeforePunct.forState !== 'not-for-of'
+        ) {
+          topForBeforePunct.forState = 'not-for-of';
+        }
+      }
       const prevWasProp =
         prevPrevTok?.type === 'punctuator' &&
         (prevPrevTok.value === '.' || prevPrevTok.value === '?.');
@@ -975,18 +1130,39 @@ function scanJs(source) {
       parenStack.push({
         kind: isControlParen ? 'control-paren' : 'expr-paren',
         isForHeader,
-        seenForSeparator: false,
+        forState: isForHeader ? 'start' : 'done',
+        pendingContainerTarget: null,
         braceDepth: braceStack.length,
         bracketDepth,
+        parenDepth: parenStack.length + 1,
       });
       expectRegex = true;
       atStatementStart = false;
     } else if (punct === ')') {
       const frame = parenStack.pop();
+      maybeRestoreForHeaderContainer();
       const isControl = frame?.kind === 'control-paren';
       expectRegex = isControl;
       atStatementStart = isControl;
     } else if (punct === '[') {
+      if (topForBeforePunct) {
+        if (
+          topForBeforePunct.forState === 'start' ||
+          topForBeforePunct.forState === 'lhs-complete'
+        ) {
+          topForBeforePunct.forState = 'in-container';
+          topForBeforePunct.pendingContainerTarget = 'lhs-complete';
+        } else if (topForBeforePunct.forState === 'decl-binding') {
+          topForBeforePunct.forState = 'in-container';
+          topForBeforePunct.pendingContainerTarget = 'decl-complete';
+        } else if (
+          topForBeforePunct.forState !== 'in-container' &&
+          topForBeforePunct.forState !== 'done' &&
+          topForBeforePunct.forState !== 'not-for-of'
+        ) {
+          topForBeforePunct.forState = 'not-for-of';
+        }
+      }
       bracketDepth += 1;
       expectRegex = true;
       atStatementStart = false;
@@ -994,9 +1170,28 @@ function scanJs(source) {
       if (bracketDepth > 0) {
         bracketDepth -= 1;
       }
+      maybeRestoreForHeaderContainer();
       expectRegex = false;
       atStatementStart = false;
     } else if (punct === '{') {
+      let isForDestructureBrace = false;
+      if (topForBeforePunct) {
+        if (topForBeforePunct.forState === 'start') {
+          topForBeforePunct.forState = 'in-container';
+          topForBeforePunct.pendingContainerTarget = 'lhs-complete';
+          isForDestructureBrace = true;
+        } else if (topForBeforePunct.forState === 'decl-binding') {
+          topForBeforePunct.forState = 'in-container';
+          topForBeforePunct.pendingContainerTarget = 'decl-complete';
+          isForDestructureBrace = true;
+        } else if (
+          topForBeforePunct.forState !== 'in-container' &&
+          topForBeforePunct.forState !== 'done' &&
+          topForBeforePunct.forState !== 'not-for-of'
+        ) {
+          topForBeforePunct.forState = 'not-for-of';
+        }
+      }
       const topPending =
         pendingBodyStack.length > 0
           ? pendingBodyStack[pendingBodyStack.length - 1]
@@ -1008,6 +1203,7 @@ function scanJs(source) {
         atStatementStart = true;
       } else {
         const isObjectBrace =
+          isForDestructureBrace ||
           Boolean(prevTok?.isForOfSeparator) ||
           (prevTok?.type === 'punctuator' &&
             OBJECT_BRACE_PRECEDING_PUNCTUATORS.has(prevTok.value)) ||
@@ -1019,6 +1215,7 @@ function scanJs(source) {
       }
     } else if (punct === '}') {
       const kind = braceStack.pop();
+      maybeRestoreForHeaderContainer();
       if (kind === 'object' || kind === 'expr-body') {
         expectRegex = false;
         atStatementStart = false;
@@ -1026,11 +1223,22 @@ function scanJs(source) {
         expectRegex = true;
         atStatementStart = true;
       }
-    } else if (punct === ';') {
-      const activeFor = getActiveForHeader();
-      if (activeFor) {
-        activeFor.seenForSeparator = true;
+    } else if (punct === '.' || punct === '?.') {
+      if (topForBeforePunct) {
+        if (topForBeforePunct.forState === 'lhs-complete') {
+          topForBeforePunct.forState = 'lhs-member';
+        } else if (
+          topForBeforePunct.forState !== 'in-container' &&
+          topForBeforePunct.forState !== 'done' &&
+          topForBeforePunct.forState !== 'not-for-of'
+        ) {
+          topForBeforePunct.forState = 'not-for-of';
+        }
       }
+      expectRegex = false;
+      atStatementStart = false;
+    } else if (punct === ';') {
+      failForHeaderIfActive();
       while (
         pendingBodyStack.length > 0 &&
         pendingBodyStack[pendingBodyStack.length - 1].parenDepth ===
@@ -1040,19 +1248,15 @@ function scanJs(source) {
       }
       expectRegex = true;
       atStatementStart = true;
-    } else if (punct === '=') {
-      const activeFor = getActiveForHeader();
-      if (activeFor) {
-        activeFor.seenForSeparator = true;
-      }
-      expectRegex = true;
-      atStatementStart = false;
     } else if (punct === '++' || punct === '--') {
+      failForHeaderIfActive();
       atStatementStart = false;
     } else if (EXPRESSION_PUNCTUATORS.has(punct)) {
+      failForHeaderIfActive();
       expectRegex = true;
       atStatementStart = false;
     } else {
+      failForHeaderIfActive();
       expectRegex = false;
       atStatementStart = false;
     }
