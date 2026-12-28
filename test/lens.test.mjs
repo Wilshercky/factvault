@@ -931,7 +931,7 @@ test('60-second synthetic end-to-end CLI quickstart runs cleanly in os.tmpdir()'
 
 // --- CLI UX Polish: --help, bad-flag --json, and >64KB piped --json drain ---
 
-test('CLI --help documents all commands, options, M5 ingest note, and deterministic exit codes', () => {
+test('CLI --help documents all commands, options, ingest adapter seam, and deterministic exit codes', () => {
   const help = runCli(['--help']);
   assert.equal(help.status, 0);
   for (const snippet of [
@@ -941,21 +941,25 @@ test('CLI --help documents all commands, options, M5 ingest note, and determinis
     'check activate <dir>',
     'render-lens <dir>',
     'breach confirm|dismiss|clear',
-    'ingest <dir>',
-    'planned for M5',
+    'ingest <dir> --fixture <path>',
+    'normalized-json',
     'Exit Codes:',
     '--json',
   ]) {
     assert.ok(help.stdout.includes(snippet), `Expected --help to include "${snippet}"`);
   }
 
-  // Subcommand --help works for render-lens
+  // Subcommand --help works for render-lens and ingest
   const subHelp = runCli(['render-lens', '--help']);
   assert.equal(subHelp.status, 0);
   assert.equal(subHelp.stdout, help.stdout);
+
+  const ingestHelp = runCli(['ingest', '--help']);
+  assert.equal(ingestHelp.status, 0);
+  assert.equal(ingestHelp.stdout, help.stdout);
 });
 
-test('CLI handles bad flags and unimplemented commands cleanly in text and --json modes', (t) => {
+test('CLI handles bad flags and missing required options cleanly in text and --json modes', (t) => {
   const vault = copyFixtureVault(t);
 
   // Unknown flag with --json -> exit 2 + parseable JSON
@@ -975,16 +979,16 @@ test('CLI handles bad flags and unimplemented commands cleanly in text and --jso
   assert.equal(extraArg.status, 2);
   assert.match(extraArg.stderr, /unexpected extra argument/);
 
-  // Planned M5 ingest command returns exit 1 in both text and --json modes
+  // ingest without required --fixture returns exit 1 in both text and --json modes
   const ingestText = runCli(['ingest', vault]);
   assert.equal(ingestText.status, 1);
-  assert.match(ingestText.stderr, /planned for M5/);
+  assert.match(ingestText.stderr, /--fixture/);
 
   const ingestJson = runCli(['ingest', vault, '--json']);
   assert.equal(ingestJson.status, 1);
   const parsedIngest = JSON.parse(ingestJson.stdout);
   assert.equal(parsedIngest.ok, false);
-  assert.equal(parsedIngest.code, 'COMMAND_NOT_IMPLEMENTED');
+  assert.equal(parsedIngest.code, 'MISSING_REQUIRED_OPTION');
 
   // init --json works cleanly
   const newVault = path.join(makeTempDir(t, 'factvault-m4-init-json-'), 'v');

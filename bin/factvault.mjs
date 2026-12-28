@@ -7,15 +7,12 @@ import {
   evaluateVaultChecks,
   recordBreachReview,
 } from '../src/check/index.mjs';
+import { ingestVault } from '../src/ingest/index.mjs';
 import { renderLens } from '../src/lens/index.mjs';
 import { BREACH_ACTIONS, initVault, lintVault } from '../src/vault/index.mjs';
 
 const pkgPath = fileURLToPath(new URL('../package.json', import.meta.url));
 const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-
-const PLANNED_UNIMPLEMENTED_COMMANDS = new Set([
-  'ingest',
-]);
 
 const BREACH_ACTION_SET = new Set(BREACH_ACTIONS);
 
@@ -49,8 +46,10 @@ Commands:
       Append a human breach review judgment to state/breach-reviews.jsonl
       (a BREACH raises a human review candidate only; never auto-marks a thesis broken).
 
-  ingest <dir> --fixture <path>
-      Ingest offline primary-source fixture records (planned for M5).
+  ingest <dir> --fixture <path> [--adapter <name>] [--json]
+      Ingest offline normalized primary_xbrl / primary_ir_extracted facts into
+      world/facts/<id>.jsonl and quarantine disputed claims into world/claims/<id>.jsonl
+      through a pluggable offline adapter (default: normalized-json).
 
 Global Options:
   -h, --help      Show this help message
@@ -58,10 +57,11 @@ Global Options:
   --json          Emit structured JSON output to stdout
 
 Exit Codes:
-  0  Success (lint passed, checks evaluated with zero integrity failures, or lens rendered)
+  0  Success (lint passed, checks evaluated with zero integrity failures, lens rendered,
+     or offline fixture ingested)
   1  Operational, validation, or integrity failure (lint error, TAMPER_OR_UNAPPROVED,
-     missing required option or option value such as --ref/--note/--as-of, fail-closed
-     preflight/I/O error, or unimplemented command)
+     missing required option or option value such as --ref/--note/--as-of/--fixture/--adapter,
+     quarantine/conflict/URL violation, or fail-closed preflight/I/O error)
   2  CLI usage error (missing/extra positional arguments or unknown command/option)
 `;
 
@@ -602,6 +602,94 @@ function handleBreach(rest) {
   return 0;
 }
 
+function handleIngest(rest) {
+  let targetDir = null;
+  let fixturePath;
+  let adapterName;
+  let jsonOutput = rest.includes('--json');
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === '--help' || arg === '-h') {
+      process.stdout.write(USAGE);
+      return 0;
+    }
+    if (arg === '--json') {
+      jsonOutput = true;
+      continue;
+    }
+    if (arg === '--fixture' || arg.startsWith('--fixture=')) {
+      const parsed = readFlagValue(rest, i, '--fixture');
+      if (!parsed.ok) return optionValueError(parsed.error, jsonOutput);
+      fixturePath = parsed.value;
+      i = parsed.nextIndex;
+      continue;
+    }
+    if (arg === '--adapter' || arg.startsWith('--adapter=')) {
+      const parsed = readFlagValue(rest, i, '--adapter');
+      if (!parsed.ok) return optionValueError(parsed.error, jsonOutput);
+      adapterName = parsed.value;
+      i = parsed.nextIndex;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      return usageError(`unknown option for ingest: "${arg}"`, jsonOutput);
+    }
+    if (targetDir !== null) {
+      return usageError(`unexpected extra argument for ingest: "${arg}"`, jsonOutput);
+    }
+    targetDir = arg;
+  }
+
+  if (targetDir === null) {
+    return usageError('ingest requires a target <dir> argument.', jsonOutput);
+  }
+  if (fixturePath === undefined) {
+    return optionValueError(
+      'ingest requires --fixture <path>.',
+      jsonOutput,
+      'MISSING_REQUIRED_OPTION'
+    );
+  }
+
+  const opts = { fixturePath };
+  if (adapterName !== undefined) opts.adapter = adapterName;
+
+  let result;
+  try {
+    result = ingestVault(targetDir, opts);
+  } catch (err) {
+    result = {
+      ok: false,
+      vaultRoot: null,
+      code: 'UNEXPECTED_ERROR',
+      path: '.',
+      message: err?.message || String(err),
+    };
+  }
+
+  if (jsonOutput) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+
+  if (!result.ok) {
+    process.stderr.write(
+      `factvault ingest: FAIL (${result.code}) at ${result.path}: ${result.message}\n`
+    );
+    return 1;
+  }
+
+  const s = result.summary;
+  process.stdout.write(
+    `factvault ingest: OK (${result.vaultRoot}, adapter=${result.adapter}) — facts_ingested=${s.facts_ingested}, facts_skipped=${s.facts_skipped}, claims_quarantined=${s.claims_quarantined}, claims_skipped=${s.claims_skipped}, files_written=${s.files_written}\n`
+  );
+  for (const rel of result.files_written) {
+    process.stdout.write(`  - [written] ${rel}\n`);
+  }
+  return 0;
+}
+
 function main(argv) {
   if (argv.length === 0) {
     return usageError('missing command.');
@@ -640,26 +728,8 @@ function main(argv) {
     return handleBreach(argv.slice(1));
   }
 
-  if (PLANNED_UNIMPLEMENTED_COMMANDS.has(first)) {
-    const message = `command "${first}" is planned for M5 and not yet implemented.`;
-    if (wantsJson) {
-      process.stdout.write(
-        `${JSON.stringify(
-          {
-            ok: false,
-            vaultRoot: null,
-            code: 'COMMAND_NOT_IMPLEMENTED',
-            path: '.',
-            message,
-          },
-          null,
-          2
-        )}\n`
-      );
-      return 1;
-    }
-    process.stderr.write(`Error: ${message}\nRun "factvault --help" for usage.\n`);
-    return 1;
+  if (first === 'ingest') {
+    return handleIngest(argv.slice(1));
   }
 
   return usageError(`unknown command or flag "${first}".`, wantsJson);
