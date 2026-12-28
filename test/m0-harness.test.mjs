@@ -301,6 +301,15 @@ test('runGuard fails closed on IEEE-754 float coercion inside src/decimal/', (t)
     ['es2019-u2028-in-string.mjs', `const s = "abc\u2028//"; export const y = ${num}("0.1");\n`],
     ['es2019-u2029-in-string.mjs', `const s = "abc\u2029//"; export const y = ${num}("0.1");\n`],
     ['contextual-of-div.mjs', `const of = 2; export const q = of / ${num}("0.1");\n`],
+    ['for-of-regex-slashes.mjs', `for (const x of /[//]/.exec("/")) ${num}("0.1");\n`],
+    ['for-await-of-regex.mjs', `async function run() { for await (const x of /[//]/.exec("/")) ${num}("0.1"); }\n`],
+    ['for-const-of-of-regex.mjs', `for (const of of /[//]/.exec("/")) ${num}("0.1");\n`],
+    ['for-bare-of-of-regex.mjs', `for (of of /[//]/.exec("/")) ${num}("0.1");\n`],
+    ['for-array-destructure-default-of.mjs', `for (const [a = 1] of /[//]/.exec("/")) ${num}("0.1");\n`],
+    ['for-object-destructure-default-of.mjs', `for (const { a = 1 } of /[//]/.exec("/")) ${num}("0.1");\n`],
+    ['for-c-style-let-of-div.mjs', `for (let of = 2; of / ${num}("0.1"); ) {}\n`],
+    ['for-of-rhs-of-div.mjs', `for (x of of / ${num}("0.1")) {}\n`],
+    ['for-c-style-bare-of-div.mjs', `for (of / ${num}("0.1"); false; ) {}\n`],
     ['fn-expr-div.mjs', `export const q = function() {} / ${num}("0.1");\n`],
     ['async-fn-expr-div.mjs', `export const q = async function() {} / ${num}("0.1");\n`],
     ['class-expr-div.mjs', `export const q = class {} / ${num}("0.1");\n`],
@@ -404,6 +413,7 @@ test('runGuard ignores JS comments for code bans while keeping safe Number helpe
     '  return typeof s === "number" && Number.isInteger(s) && Number.isSafeInteger(s) && !Number.isNaN(s) && Number.isFinite(s) && s <= Number.MAX_SAFE_INTEGER && s >= Number.MIN_SAFE_INTEGER;',
     '}',
     'export const slashRegex = /https?:\\/\\//;',
+    'export function safeForOf() { for (const x of /[/*]/.exec("*")) { void x; } }',
     '',
   ].join('\n');
   fs.writeFileSync(path.join(tmpDir, 'src', 'decimal', 'check.mjs'), content);
