@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "entity_id": "acme-corp",
+  "checks": [
+    {
+      "check_id": "acme-net-debt-ratio",
+      "entity_id": "acme-corp",
+      "title": "ACME Corp Net Debt / EBITDA <= 3.00 (clean pass fixture)",
+      "status": "active",
+      "expected_currency": "USD",
+      "expected_accounting_basis": "us-gaap",
+      "freshness_sla_days": 120,
+      "operator": "lte",
+      "threshold": "3.00",
+      "expression": {
+        "op": "div",
+        "left": { "op": "fact", "metric": "net_debt" },
+        "right": { "op": "fact", "metric": "ebitda" }
+      }
+    },
+    {
+      "check_id": "acme-basis-mismatch-ebitda",
+      "entity_id": "acme-corp",
+      "title": "ACME Corp basis mismatch fixture (expects us-gaap vs non-gaap fact)",
+      "status": "proposed",
+      "expected_currency": "USD",
+      "expected_accounting_basis": "us-gaap",
+      "freshness_sla_days": 120,
+      "operator": "gte",
+      "threshold": "200000000.00",
+      "expression": {
+        "op": "fact",
+        "metric": "adjusted_ebitda"
+      }
+    },
+    {
+      "check_id": "acme-stale-ocf-check",
+      "entity_id": "acme-corp",
+      "title": "ACME Corp stale filing fixture (>120d SLA)",
+      "status": "proposed",
+      "expected_currency": "USD",
+      "expected_accounting_basis": "us-gaap",
+      "freshness_sla_days": 120,
+      "operator": "gte",
+      "threshold": "150000000.00",
+      "expression": {
+        "op": "fact",
+        "metric": "operating_cash_flow"
+      }
+    }
+  ]
+}

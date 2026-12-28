@@ -71,15 +71,15 @@ function assertOkDecimal(res, expectedFormatted, expectedScale) {
   }
 }
 
-test('package root (src/index.mjs) and subpath (src/decimal/index.mjs) export identical API', async () => {
+test('package root (src/index.mjs) re-exports complete subpath (src/decimal/index.mjs) API', async () => {
   const pkgRoot = await import('factvault');
   const pkgDecimal = await import('factvault/decimal');
   const rootKeys = Object.keys(rootApi).sort();
   const subpathKeys = Object.keys(decimalSubpathApi).sort();
-  assert.deepEqual(rootKeys, subpathKeys);
-  assert.deepEqual(Object.keys(pkgRoot).sort(), subpathKeys);
+  assert.deepEqual(Object.keys(pkgRoot).sort(), rootKeys);
   assert.deepEqual(Object.keys(pkgDecimal).sort(), subpathKeys);
   for (const key of subpathKeys) {
+    assert.ok(rootKeys.includes(key), `Expected package root to re-export "${key}"`);
     assert.equal(rootApi[key], decimalSubpathApi[key]);
     assert.equal(pkgRoot[key], decimalSubpathApi[key]);
     assert.equal(pkgDecimal[key], decimalSubpathApi[key]);

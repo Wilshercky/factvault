@@ -9,7 +9,8 @@
   },
   "exports": {
     ".": "./src/index.mjs",
-    "./decimal": "./src/decimal/index.mjs"
+    "./decimal": "./src/decimal/index.mjs",
+    "./vault": "./src/vault/index.mjs"
   },
   "bin": {
     "factvault": "./bin/factvault.mjs"
