@@ -11,7 +11,8 @@
     ".": "./src/index.mjs",
     "./decimal": "./src/decimal/index.mjs",
     "./vault": "./src/vault/index.mjs",
-    "./check": "./src/check/index.mjs"
+    "./check": "./src/check/index.mjs",
+    "./lens": "./src/lens/index.mjs"
   },
   "bin": {
     "factvault": "./bin/factvault.mjs"
