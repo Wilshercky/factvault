@@ -945,6 +945,10 @@ test('B2: Guard #2 catches quoted JSON/YAML keys and colon assignments for secre
     ['json refresh_token', 'config.json', '{"refresh_token": "demo-opaque-value"}\n'],
     ['json client_secret', 'config.json', '{"client_secret": "demo-opaque-value"}\n'],
     ['yaml webhook_url', 'notes.md', 'webhook_url: https://example.invalid/hook\n'],
+    ['wrapped json api_key LF', 'config.json', `{"${apiKey}":\n  "demo-opaque-value"}\n`],
+    ['wrapped json password LF both sides', 'config.json', `{"${pwKey}"\n  :\n  "demo-opaque-value"}\n`],
+    ['wrapped json api_key CRLF', 'config.json', `{"${apiKey}":\r\n  "demo-opaque-value"}\n`],
+    ['escaped quotes inside json secret value', 'config.json', `{"${apiKey}":\n  "demo-\\"opaque\\"-value"}\n`],
   ];
 
   for (const [label, fileName, content] of cases) {
@@ -1125,4 +1129,20 @@ test('B5: unreadable vault file and directory fail closed with IO_READ_ERROR and
   } finally {
     fs.chmodSync(blockedDir, 0o755);
   }
+});
+
+test('B5: CLI --json drains >64KB piped stdout cleanly without truncation', () => {
+  const longMissingPath = path.join('fixtures', 'vault', 'a'.repeat(120000));
+  const res = spawnSync(process.execPath, [CLI_PATH, 'lint', longMissingPath, '--json'], {
+    encoding: 'utf8',
+    maxBuffer: 1024 * 1024,
+  });
+  assert.equal(res.status, 1);
+  assert.ok(
+    res.stdout.length > 65536,
+    `Expected >64KB JSON stdout, got ${res.stdout.length} bytes`
+  );
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.ok, false);
+  assert.ok(Array.isArray(parsed.errors) && parsed.errors.length > 0);
 });

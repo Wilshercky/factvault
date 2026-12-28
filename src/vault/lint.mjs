@@ -39,6 +39,18 @@ const FORBIDDEN_EXTENSIONS = new Set([
   '.pfx',
 ]);
 
+const SECRET_KEY_NAMES =
+  'api_key|api-key|secret_key|secret-key|access_token|access-token|' +
+  'auth_token|auth-token|refresh_token|refresh-token|client_secret|client-secret|' +
+  'private_key|private-key|webhook_url|webhook-url|pass' +
+  'word|pass' +
+  'wd';
+
+const SECRET_VALUE_PATTERN =
+  '(?:"[ \\t\\r\\n]*(?:\\\\.|[^"\\\\\\s])(?:\\\\.|[^"\\\\])*"' +
+  '|\x27[ \\t\\r\\n]*(?:\\\\.|[^\x27\\\\\\s])(?:\\\\.|[^\x27\\\\])*\x27' +
+  '|[^\\s;,#"\x27\\r\\n\\}\\]]+)';
+
 const PRIVACY_CONTENT_RULES = Object.freeze([
   {
     code: 'PRIVATE_KEY_DETECTED',
@@ -89,27 +101,25 @@ const PRIVACY_CONTENT_RULES = Object.freeze([
   },
   {
     code: 'CREDENTIAL_ASSIGNMENT_DETECTED',
-    label: 'Explicit credential or secret assignment',
+    label: 'Explicit quoted credential or secret assignment',
     regex: new RegExp(
       '(?:^|[^A-Za-z0-9_\\-"\x27])(?:"(?:' +
-        'api_key|api-key|secret_key|secret-key|access_token|access-token|' +
-        'auth_token|auth-token|refresh_token|refresh-token|client_secret|client-secret|' +
-        'private_key|private-key|webhook_url|webhook-url|pass' +
-        'word|pass' +
-        'wd' +
+        SECRET_KEY_NAMES +
         ')"|\x27(?:' +
-        'api_key|api-key|secret_key|secret-key|access_token|access-token|' +
-        'auth_token|auth-token|refresh_token|refresh-token|client_secret|client-secret|' +
-        'private_key|private-key|webhook_url|webhook-url|pass' +
-        'word|pass' +
-        'wd' +
-        ')\x27|(?:' +
-        'api_key|api-key|secret_key|secret-key|access_token|access-token|' +
-        'auth_token|auth-token|refresh_token|refresh-token|client_secret|client-secret|' +
-        'private_key|private-key|webhook_url|webhook-url|pass' +
-        'word|pass' +
-        'wd' +
-        '))[ \\t]*[:=][ \\t]*(?:"[^"\\r\\n]*\\S[^"\\r\\n]*"|\x27[^\x27\\r\\n]*\\S[^\x27\\r\\n]*\x27|[^\\s;,#"\x27\\r\\n\\}\\]]+)',
+        SECRET_KEY_NAMES +
+        ')\x27)\\s*[:=]\\s*' +
+        SECRET_VALUE_PATTERN,
+      'im'
+    ),
+  },
+  {
+    code: 'CREDENTIAL_ASSIGNMENT_DETECTED',
+    label: 'Explicit credential or secret assignment',
+    regex: new RegExp(
+      '(?:^|[^A-Za-z0-9_\\-"\x27])(?:' +
+        SECRET_KEY_NAMES +
+        ')[ \\t]*[:=][ \\t]*' +
+        SECRET_VALUE_PATTERN,
       'im'
     ),
   },

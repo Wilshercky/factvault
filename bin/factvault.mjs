@@ -35,7 +35,7 @@ Options:
 
 function usageError(message) {
   process.stderr.write(`Error: ${message}\nRun "factvault --help" for usage.\n`);
-  process.exit(2);
+  return 2;
 }
 
 function handleInit(rest) {
@@ -43,19 +43,19 @@ function handleInit(rest) {
   for (const arg of rest) {
     if (arg === '--help' || arg === '-h') {
       process.stdout.write(USAGE);
-      process.exit(0);
+      return 0;
     }
     if (arg.startsWith('-')) {
-      usageError(`unknown option for init: "${arg}"`);
+      return usageError(`unknown option for init: "${arg}"`);
     }
     if (targetDir !== null) {
-      usageError(`unexpected extra argument for init: "${arg}"`);
+      return usageError(`unexpected extra argument for init: "${arg}"`);
     }
     targetDir = arg;
   }
 
   if (targetDir === null) {
-    usageError('init requires a target <dir> argument.');
+    return usageError('init requires a target <dir> argument.');
   }
 
   let result;
@@ -65,17 +65,17 @@ function handleInit(rest) {
     process.stderr.write(
       `factvault init: FAIL (UNEXPECTED_ERROR): ${err?.message || String(err)}\n`
     );
-    process.exit(1);
+    return 1;
   }
   if (!result.ok) {
     process.stderr.write(`factvault init: FAIL (${result.code}): ${result.error}\n`);
-    process.exit(1);
+    return 1;
   }
 
   process.stdout.write(
     `factvault init: OK (${result.vaultRoot}) — created ${result.created.length}, existing ${result.existing.length}\n`
   );
-  process.exit(0);
+  return 0;
 }
 
 function handleLint(rest) {
@@ -86,7 +86,7 @@ function handleLint(rest) {
   for (const arg of rest) {
     if (arg === '--help' || arg === '-h') {
       process.stdout.write(USAGE);
-      process.exit(0);
+      return 0;
     }
     if (arg === '--modifying-lens') {
       modifyingLens = true;
@@ -97,16 +97,16 @@ function handleLint(rest) {
       continue;
     }
     if (arg.startsWith('-')) {
-      usageError(`unknown option for lint: "${arg}"`);
+      return usageError(`unknown option for lint: "${arg}"`);
     }
     if (targetDir !== null) {
-      usageError(`unexpected extra argument for lint: "${arg}"`);
+      return usageError(`unexpected extra argument for lint: "${arg}"`);
     }
     targetDir = arg;
   }
 
   if (targetDir === null) {
-    usageError('lint requires a target <dir> argument.');
+    return usageError('lint requires a target <dir> argument.');
   }
 
   let result;
@@ -130,7 +130,7 @@ function handleLint(rest) {
 
   if (jsonOutput) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    process.exit(result.ok ? 0 : 1);
+    return result.ok ? 0 : 1;
   }
 
   if (!result.ok) {
@@ -138,46 +138,48 @@ function handleLint(rest) {
     for (const err of result.errors) {
       process.stderr.write(`  - [${err.guard}] ${err.path} (${err.code}): ${err.message}\n`);
     }
-    process.exit(1);
+    return 1;
   }
 
   process.stdout.write(
     `factvault lint: PASS (${result.vaultRoot}) — files=${result.stats.filesScanned}, entities=${result.stats.entities}, facts=${result.stats.facts}, claims=${result.stats.claims}, checks=${result.stats.checks}, lens=${result.stats.lensPages}\n`
   );
-  process.exit(0);
+  return 0;
 }
 
-const args = process.argv.slice(2);
+function main(argv) {
+  if (argv.length === 0) {
+    return usageError('missing command.');
+  }
 
-if (args.length === 0) {
-  usageError('missing command.');
+  const first = argv[0];
+
+  if (first === '--help' || first === '-h') {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+
+  if (first === '--version' || first === '-v') {
+    process.stdout.write(`factvault ${pkg.version}\n`);
+    return 0;
+  }
+
+  if (first === 'init') {
+    return handleInit(argv.slice(1));
+  }
+
+  if (first === 'lint') {
+    return handleLint(argv.slice(1));
+  }
+
+  if (PLANNED_UNIMPLEMENTED_COMMANDS.has(first)) {
+    process.stderr.write(
+      `Error: command "${first}" is part of the planned CLI contract and not yet implemented.\nRun "factvault --help" for usage.\n`
+    );
+    return 1;
+  }
+
+  return usageError(`unknown command or flag "${first}".`);
 }
 
-const first = args[0];
-
-if (first === '--help' || first === '-h') {
-  process.stdout.write(USAGE);
-  process.exit(0);
-}
-
-if (first === '--version' || first === '-v') {
-  process.stdout.write(`factvault ${pkg.version}\n`);
-  process.exit(0);
-}
-
-if (first === 'init') {
-  handleInit(args.slice(1));
-}
-
-if (first === 'lint') {
-  handleLint(args.slice(1));
-}
-
-if (PLANNED_UNIMPLEMENTED_COMMANDS.has(first)) {
-  process.stderr.write(
-    `Error: command "${first}" is part of the planned CLI contract and not yet implemented.\nRun "factvault --help" for usage.\n`
-  );
-  process.exit(1);
-}
-
-usageError(`unknown command or flag "${first}".`);
+process.exitCode = main(process.argv.slice(2));
