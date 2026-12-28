@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { runGuard } from '../scripts/clean-room-guard.mjs';
+import { lexJs, runGuard, stripJsComments } from '../scripts/clean-room-guard.mjs';
 
 const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -263,4 +263,173 @@ test('CLI supports --help, -h, --version, -v and rejects unknown flags/commands'
   });
   assert.notEqual(noArgsRes.status, 0);
   assert.match(noArgsRes.stderr, /--help/);
+});
+
+test('runGuard fails closed on IEEE-754 float coercion inside src/decimal/', (t) => {
+  const num = 'Num' + 'ber';
+  const pf = 'parse' + 'Float';
+  const badSnippets = [
+    ['bare-parsefloat.mjs', `export const x = ${pf}("0.1");\n`],
+    ['spaced-parsefloat.mjs', `export const x = ${pf} ("0.1");\n`],
+    ['global-parsefloat.mjs', `export const x = globalThis.${pf}("0.1");\n`],
+    ['number-parsefloat.mjs', `export const x = ${num}.${pf}("0.1");\n`],
+    ['bracket-parsefloat.mjs', `export const x = globalThis['${pf}']("0.1");\n`],
+    ['string-destructure-parsefloat.mjs', `const { "${pf}": f } = globalThis; export const y = f("0.1");\n`],
+    ['bare-number.mjs', `export const y = ${num}("0.1");\n`],
+    ['paren-number.mjs', `export const y = (${num})("0.1");\n`],
+    ['paren-call-number.mjs', `export const y = (${num}).call(null, "0.1");\n`],
+    ['alias-number.mjs', `const convert = ${num}; export const y = convert("0.1");\n`],
+    ['destructured-number.mjs', `const { ${num}: n } = globalThis; export const y = n("0.1");\n`],
+    ['optional-number.mjs', `export const y = ${num}?.("0.1");\n`],
+    ['new-number.mjs', `export const z = new ${num}(1);\n`],
+    ['global-number.mjs', `export const y = globalThis.${num}(x);\n`],
+    ['global-spaced-number.mjs', `export const y = globalThis . ${num} (x);\n`],
+    ['global-alias-number.mjs', `const fn = globalThis.${num}; export const y = fn(x);\n`],
+    ['window-number.mjs', `export const y = window . ${num} (x);\n`],
+    ['self-number.mjs', `export const y = self . ${num} (x);\n`],
+    ['bracket-number-single.mjs', `export const y = globalThis['${num}'](x);\n`],
+    ['bracket-number-double.mjs', `export const y = globalThis [ "${num}" ] (x);\n`],
+    ['bracket-number-template.mjs', `export const y = globalThis[\`${num}\`](x);\n`],
+    ['bracket-number-escaped.mjs', `export const y = globalThis["\\u004eumber"](x);\n`],
+    ['paren-bracket-number.mjs', `export const y = globalThis[("${num}")]("0.1");\n`],
+    ['string-destructure-number.mjs', `const { "${num}": n } = globalThis; export const y = n("0.1");\n`],
+    ['indirect-key-number.mjs', `const k = "${num}"; export const y = globalThis[k]("0.1");\n`],
+    ['unicode-ident-number.mjs', `export const y = N\\u0075mber("0.1");\n`],
+    ['nbsp-after-number.mjs', `export const y = ${num}\u00a0("0.1");\n`],
+    ['u2028-after-number.mjs', `export const y = ${num}\u2028("0.1");\n`],
+    ['u2029-after-number.mjs', `export const y = ${num}\u2029("0.1");\n`],
+    ['es2019-u2028-in-string.mjs', `const s = "abc\u2028//"; export const y = ${num}("0.1");\n`],
+    ['es2019-u2029-in-string.mjs', `const s = "abc\u2029//"; export const y = ${num}("0.1");\n`],
+    ['crlf-line-continuation.mjs', `'line1\\` + `\r\n// not a comment'; ${num}("0.1");\n`],
+    ['ls-u2028-comment.mjs', `// notes\u2028${num}("0.1");\n`],
+    ['ps-u2029-comment.mjs', `// notes\u2029${num}("0.1");\n`],
+    ['call-number.mjs', `export const y = ${num}.call(null, x);\n`],
+    ['apply-number.mjs', `export const y = ${num} . apply (null, [x]);\n`],
+    ['bind-number.mjs', `export const y = ${num} . bind (null);\n`],
+    ['template-interp-number.mjs', `export const y = \`\${/* ok */ globalThis.${num}(x)}\`;\n`],
+    ['string-comment-evasion.mjs', `const s = "/*"; export const y = globalThis.${num}(x); // */\n`],
+    ['bare-pow.mjs', 'export const p = Math.' + 'pow(10, 2);\n'],
+    ['spaced-pow.mjs', 'export const p = Math . ' + 'pow (10, 2);\n'],
+    ['optional-pow.mjs', 'export const p = Math?.pow(10, 2);\n'],
+    ['global-pow.mjs', 'export const p = globalThis.Math.' + 'pow(10, 2);\n'],
+    ['bracket-pow.mjs', "export const p = Math['" + "pow'](10, 2);\n"],
+    ['bracket-math-pow.mjs', 'export const p = globalThis["Math"]["pow"](10, 2);\n'],
+    ['paren-bracket-math-pow.mjs', 'export const p = globalThis[("Math")][("pow")](10, 2);\n'],
+    ['destructured-math.mjs', 'const { pow } = Math; export const p = pow(10, 2);\n'],
+  ];
+
+  for (const [filename, code] of badSnippets) {
+    const tmpDir = createValidFixture(t);
+    fs.mkdirSync(path.join(tmpDir, 'src', 'decimal'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'src', 'decimal', filename), code);
+
+    const result = runGuard(tmpDir);
+    assert.equal(result.ok, false, `Expected guard to fail for ${filename}`);
+    assert.ok(
+      result.errors.some((e) => e.includes(`src/decimal/${filename}`)),
+      `Expected error mentioning src/decimal/${filename}, got: ${result.errors.join('; ')}`
+    );
+  }
+});
+
+test('runGuard catches CODE_SAFETY_RULES across line terminators and string continuations', (t) => {
+  const ev = 'ev' + 'al';
+  const badCodeFiles = [
+    ['u2028-eval.mjs', `// note\u2028${ev}("1");\n`],
+    ['crlf-cont-eval.mjs', `'line1\\` + `\r\n// not a comment'; ${ev}("1");\n`],
+  ];
+
+  for (const [filename, code] of badCodeFiles) {
+    const tmpDir = createValidFixture(t);
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'src', filename), code);
+
+    const result = runGuard(tmpDir);
+    assert.equal(result.ok, false, `Expected guard to fail for ${filename}`);
+    assert.ok(
+      result.errors.some((e) => e.includes(`src/${filename}`)),
+      `Expected error mentioning src/${filename}, got: ${result.errors.join('; ')}`
+    );
+  }
+});
+
+test('runGuard fails closed on malformed or unterminated JS constructs without hanging', (t) => {
+  const malformedFiles = [
+    ['truncated-unicode-eof.mjs', 'const x = 1; \\u'],
+    ['truncated-unicode-short.mjs', 'const x = \\u12;'],
+    ['empty-unicode-brace.mjs', 'const x = \\u{};'],
+    ['unterminated-string-eof.mjs', 'const x = "unterminated'],
+    ['unterminated-string-lf.mjs', 'const x = "unterminated\nconst y = 1;\n'],
+    ['unterminated-template.mjs', 'const x = `unterminated'],
+    ['unterminated-block-comment.mjs', 'const x = 1; /* unterminated'],
+  ];
+
+  for (const [filename, code] of malformedFiles) {
+    const tmpDir = createValidFixture(t);
+    fs.mkdirSync(path.join(tmpDir, 'src', 'decimal'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'src', 'decimal', filename), code);
+
+    const result = runGuard(tmpDir);
+    assert.equal(result.ok, false, `Expected guard to fail closed for ${filename}`);
+    assert.ok(
+      result.errors.some((e) => e.includes(`src/decimal/${filename}`)),
+      `Expected error mentioning src/decimal/${filename}, got: ${result.errors.join('; ')}`
+    );
+  }
+});
+
+test('runGuard ignores JS comments for code bans while keeping safe Number helpers and messages allowed', (t) => {
+  const tmpDir = createValidFixture(t);
+  fs.mkdirSync(path.join(tmpDir, 'src', 'decimal'), { recursive: true });
+  const num = 'Num' + 'ber';
+  const pf = 'parse' + 'Float';
+  const content = [
+    `// Never call ${num}("0.1"), ${pf}(x), or Math.pow(10, 2)`,
+    `/* globalThis["Math"]["pow"](10, 2) ${num}(x) Math . pow(10, 2) ev` +
+      `al("1") new Func` +
+      `tion("1") */`,
+    `export const msg = "${num} is forbidden";`,
+    `export const tag = '[object ${num}]';`,
+    'export function isValidScale(s) {',
+    '  return typeof s === "number" && Number.isInteger(s) && Number.isSafeInteger(s) && !Number.isNaN(s) && Number.isFinite(s) && s <= Number.MAX_SAFE_INTEGER && s >= Number.MIN_SAFE_INTEGER;',
+    '}',
+    '',
+  ].join('\n');
+  fs.writeFileSync(path.join(tmpDir, 'src', 'decimal', 'check.mjs'), content);
+
+  const result = runGuard(tmpDir);
+  assert.equal(
+    result.ok,
+    true,
+    `Unexpected guard errors: ${result.errors.join('; ')}`
+  );
+
+  // Verify scanner helpers directly
+  const stripped = stripJsComments('const a = 1; // comment\u2028const b = 2;\n');
+  assert.ok(stripped.includes('const b = 2;'));
+  assert.equal(stripped.includes('comment'), false);
+  const hashbangTokens = lexJs('#!/usr/bin/env node\nconst x = 10n;\n');
+  assert.equal(hashbangTokens[0].type, 'identifier');
+  assert.equal(hashbangTokens[0].value, 'const');
+  const crlfTokens = lexJs(`'line1\\` + `\r\n// not a comment'; x;\n`);
+  assert.equal(crlfTokens[0].type, 'string');
+  assert.ok(crlfTokens[0].value.includes('// not a comment'));
+  assert.equal(crlfTokens[2].type, 'identifier');
+  assert.equal(crlfTokens[2].value, 'x');
+});
+
+test('runGuard still fails closed on secrets and local paths hidden inside JS comments', (t) => {
+  const tmpDir = createValidFixture(t);
+  fs.mkdirSync(path.join(tmpDir, 'src', 'decimal'), { recursive: true });
+  const syntheticToken = 'gh' + 'p_' + 'b'.repeat(36);
+  const syntheticLeak = '/Us' + 'ers/example/private.txt';
+  fs.writeFileSync(
+    path.join(tmpDir, 'src', 'decimal', 'comment-leak.mjs'),
+    `// secret: ${syntheticToken}\n/* path: ${syntheticLeak} */\nexport const ok = 1n;\n`
+  );
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.includes('GitHub')));
+  assert.ok(result.errors.some((e) => e.includes('home path leak')));
 });
