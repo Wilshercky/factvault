@@ -14,12 +14,15 @@ Zero-dependency Node `>=22` ESM exact-decimal (`BigInt`) Markdown/Obsidian resea
 
 ## Domain & Architecture
 
-Core domain concepts and architectural invariants are documented in:
+![factvault architecture](docs/architecture.svg)
+
+Core domain concepts, architectural invariants, and release-readiness audit records are documented in:
 
 - [`GLOSSARY.md`](./GLOSSARY.md) — The 9 canonical domain terms (`World`, `Fact`, `Disputed Claim`, `Entity`, `Lens`, `Decimal Check`, `Check Breach`, `Provenance Tier`, `Check State`).
 - [`docs/adr/0001-split-mutability-public-vault.md`](./docs/adr/0001-split-mutability-public-vault.md) — Split-mutability vault structure and public-research-only invariant.
 - [`docs/adr/0002-sha256-human-gated-checks.md`](./docs/adr/0002-sha256-human-gated-checks.md) — Canonical SHA-256 `spec_hash` approvals, `TAMPER_OR_UNAPPROVED`, and human breach review.
 - [`docs/adr/0003-zero-dep-node-bigint-decimal-engine.md`](./docs/adr/0003-zero-dep-node-bigint-decimal-engine.md) — Zero-dependency Node `>=22` ESM runtime, `BigInt` exact-decimal engine, bounded non-executable AST DSL, and fail-closed freshness/basis/currency rules.
+- [`docs/v0.1.0-pre-public-audit.md`](./docs/v0.1.0-pre-public-audit.md) — Executed `v0.1.0` pre-public clean-room audit checklist (operator-only release gates held unchecked).
 
 ## Split-Mutability Vault Layout
 
@@ -74,9 +77,11 @@ factvault breach confirm|dismiss|clear <dir> <check-id> --note <text> [--reviewe
   Append a human review judgment to state/breach-reviews.jsonl (a BREACH raises a human review candidate
   only and never automatically marks a thesis broken).
 
-factvault ingest <dir> --fixture <path>
-  Offline pluggable adapter seam for ingesting normalized primary_xbrl / primary_ir_extracted JSON records
-  (planned for M5).
+factvault ingest <dir> --fixture <path> [--adapter <name>] [--json]
+  Offline pluggable adapter seam (default: normalized-json) that validates and routes verified
+  primary_xbrl / primary_ir_extracted facts to world/facts/<id>.jsonl and quarantines disputed
+  claims to world/claims/<id>.jsonl atomically (fail-closed on URLs, symlinks, JS Numbers,
+  secrets/portfolio markers, conflicts, or malformed/mixed records).
 ```
 
 ## 60-Second Synthetic Quickstart
@@ -86,7 +91,7 @@ Requires **Node.js `>=22.0.0`** with zero dependencies and zero network access. 
 - **`acme-corp` (`ACME Corp`):** Fictional US issuer reporting under `us-gaap` in `USD` on a quarterly cadence (`120d` freshness SLA). Exercises clean `PASS` checks, restatements via `supersedes`, stale filing detection (`STALE`), accounting-basis mismatch (`us-gaap` vs `non-gaap` -> `INCOMPLETE`), and quarantined commentary in `world/claims/acme-corp.jsonl`.
 - **`nordic-ind` (`Nordic Industrial SA`):** Fictional EU issuer reporting under `ifrs` in `EUR` on a semi-annual cadence (`210d` freshness SLA). Exercises `primary_ir_extracted` verbatim source locators, currency mismatch (`EUR` vs `USD` -> `INCOMPLETE`), and a `BREACH` -> human review (`confirm | dismiss | clear`) workflow.
 
-Copy-paste the commands below from the repository root to run the full end-to-end workflow in an isolated temporary directory (note: the offline `ingest` adapter lands in `M5`, so this quickstart seeds the synthetic `acme-corp` and `nordic-ind` fixtures directly):
+Copy-paste the commands below from the repository root to run the full end-to-end workflow — including offline `ingest` — in an isolated temporary directory:
 
 ```sh
 VAULT_DIR="$(mktemp -d)"
@@ -94,32 +99,38 @@ VAULT_DIR="$(mktemp -d)"
 # 1. Bootstrap a fresh split-mutability vault skeleton
 node bin/factvault.mjs init "$VAULT_DIR"
 
-# 2. Copy synthetic acme-corp & nordic-ind fixtures (offline `ingest` lands in M5)
-cp -R fixtures/vault/world fixtures/vault/checks fixtures/vault/lens "$VAULT_DIR/"
+# 2. Seed synthetic entity maps, check specs, lens templates, and initial approval/review logs
+cp fixtures/vault/world/entities/*.json "$VAULT_DIR/world/entities/"
+cp fixtures/vault/checks/*.checks.json "$VAULT_DIR/checks/"
+cp fixtures/vault/lens/entities/*.md "$VAULT_DIR/lens/entities/"
 cp fixtures/vault/state/approvals.jsonl fixtures/vault/state/breach-reviews.jsonl "$VAULT_DIR/state/"
 
-# 3. Verify all 4 fail-closed vault guards
+# 3. Ingest synthetic offline facts (primary_xbrl + primary_ir_extracted + supersedes)
+#    and quarantine disputed claims into world/claims/ via the offline adapter seam
+node bin/factvault.mjs ingest "$VAULT_DIR" --fixture fixtures/ingest/synthetic-batch.json
+
+# 4. Verify all 4 fail-closed vault guards
 node bin/factvault.mjs lint "$VAULT_DIR"
 
-# 4. Approve & activate a proposed check via canonical SHA-256 spec_hash
+# 5. Approve & activate a proposed check via canonical SHA-256 spec_hash
 node bin/factvault.mjs check activate "$VAULT_DIR" acme-stale-ocf-check --ref "review-2026-q4"
 
-# 5. Evaluate active Decimal Checks deterministically (0-LLM, exact BigInt decimals)
+# 6. Evaluate active Decimal Checks deterministically (0-LLM, exact BigInt decimals)
 node bin/factvault.mjs check "$VAULT_DIR" --as-of 2026-12-28
 
-# 6. Render check tables strictly inside fenced lens markers (preserving ## Operator Notes)
+# 7. Render check tables strictly inside fenced lens markers (preserving ## Operator Notes)
 node bin/factvault.mjs render-lens "$VAULT_DIR"
 
-# 7. Record human breach review judgments (confirm | dismiss | clear)
+# 8. Record human breach review judgments (confirm | dismiss | clear)
 node bin/factvault.mjs breach confirm "$VAULT_DIR" nordic-ebit-margin --note "Reviewed H1 interim report; margin compression confirmed"
 node bin/factvault.mjs breach dismiss "$VAULT_DIR" nordic-ebit-margin --note "Temporary input-cost spike; monitoring H2 recovery"
 node bin/factvault.mjs breach clear "$VAULT_DIR" nordic-ebit-margin --note "Review cycle closed pending next filing"
 
-# 8. Re-render lens tables with latest breach review status and re-verify lint (exit 0)
+# 9. Re-render lens tables with latest breach review status and re-verify lint (exit 0)
 node bin/factvault.mjs render-lens "$VAULT_DIR"
 node bin/factvault.mjs lint "$VAULT_DIR"
 
-# 9. Clean up temporary vault
+# 10. Clean up temporary vault
 rm -rf "$VAULT_DIR"
 ```
 
