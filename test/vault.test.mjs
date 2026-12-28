@@ -867,3 +867,262 @@ test('CLI supports init, lint, --json, --modifying-lens, and exits with 0 / 1 / 
   assert.equal(verRes.status, 0);
   assert.match(verRes.stdout.trim(), /^factvault 0\.0\.1$/);
 });
+
+// --- Round-1 Blind Review Regression Tests (B1-B5) ---
+
+test('B1: Guard #2 catches .env* prefix files (.envrc, .env_prod) and fails closed on binary / non-UTF-8 files', (t) => {
+  for (const name of ['.envrc', '.env_prod', '.ENV.backup']) {
+    const v = copyFixtureVault(t);
+    fs.writeFileSync(path.join(v, name), 'export SYNTHETIC=1\n');
+    const r = lintVault(v);
+    assert.equal(r.ok, false, `Expected Guard #2 failure for ${name}`);
+    assert.ok(
+      r.errors.some((e) => e.guard === 'privacy_secret_scan' && e.code === 'FORBIDDEN_FILE'),
+      `Expected FORBIDDEN_FILE for ${name}`
+    );
+  }
+
+  // Plain binary file with NUL bytes
+  const vBin = copyFixtureVault(t);
+  fs.writeFileSync(
+    path.join(vBin, 'attachment.bin'),
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03])
+  );
+  const rBin = lintVault(vBin);
+  assert.equal(rBin.ok, false);
+  assert.ok(
+    rBin.errors.some(
+      (e) =>
+        e.guard === 'privacy_secret_scan' &&
+        e.code === 'UNSCANNABLE_BINARY_FILE' &&
+        e.path === 'attachment.bin'
+    )
+  );
+
+  // Invalid UTF-8 bytes without NUL
+  const vBadUtf8 = copyFixtureVault(t);
+  fs.writeFileSync(path.join(vBadUtf8, 'bad-utf8.dat'), Buffer.from([0xff, 0xfe, 0xfd]));
+  const rBadUtf8 = lintVault(vBadUtf8);
+  assert.equal(rBadUtf8.ok, false);
+  assert.ok(
+    rBadUtf8.errors.some(
+      (e) =>
+        e.guard === 'privacy_secret_scan' &&
+        e.code === 'UNSCANNABLE_BINARY_FILE' &&
+        e.path === 'bad-utf8.dat'
+    )
+  );
+
+  // Binary file containing NUL bytes AND embedded account_balance marker
+  const vBinLeak = copyFixtureVault(t);
+  fs.writeFileSync(
+    path.join(vBinLeak, 'leak.bin'),
+    Buffer.concat([Buffer.from([0x00, 0x01, 0x02]), Buffer.from('account_balance: 9999\n')])
+  );
+  const rBinLeak = lintVault(vBinLeak);
+  assert.equal(rBinLeak.ok, false);
+  assert.ok(
+    rBinLeak.errors.some(
+      (e) => e.guard === 'privacy_secret_scan' && e.code === 'UNSCANNABLE_BINARY_FILE'
+    )
+  );
+  assert.ok(
+    rBinLeak.errors.some(
+      (e) => e.guard === 'privacy_secret_scan' && e.code === 'PORTFOLIO_MARKER_DETECTED'
+    )
+  );
+});
+
+test('B2: Guard #2 catches quoted JSON/YAML keys and colon assignments for secrets without token prefixes', (t) => {
+  const pwKey = 'pass' + 'word';
+  const apiKey = 'api_' + 'key';
+  const cases = [
+    ['json password', 'config.json', `{"${pwKey}": "demo-opaque-value"}\n`],
+    ['json api_key', 'config.json', `{"${apiKey}": "demo-opaque-value"}\n`],
+    ['single-quoted api_key', 'notes.md', `'${apiKey}': 'demo-opaque-value'\n`],
+    ['yaml api_key', 'notes.md', `${apiKey}: demo-opaque-value\n`],
+    ['yaml password', 'notes.md', `${pwKey}: demo-opaque-value\n`],
+    ['json refresh_token', 'config.json', '{"refresh_token": "demo-opaque-value"}\n'],
+    ['json client_secret', 'config.json', '{"client_secret": "demo-opaque-value"}\n'],
+    ['yaml webhook_url', 'notes.md', 'webhook_url: https://example.invalid/hook\n'],
+  ];
+
+  for (const [label, fileName, content] of cases) {
+    const v = copyFixtureVault(t);
+    fs.writeFileSync(path.join(v, fileName), content, 'utf8');
+    const r = lintVault(v);
+    assert.equal(r.ok, false, `Expected Guard #2 failure for ${label}`);
+    assert.ok(
+      r.errors.some(
+        (e) =>
+          e.guard === 'privacy_secret_scan' && e.code === 'CREDENTIAL_ASSIGNMENT_DETECTED'
+      ),
+      `Expected CREDENTIAL_ASSIGNMENT_DETECTED for ${label}, got: ${JSON.stringify(r.errors)}`
+    );
+  }
+});
+
+test('B3: lintVault requires all three state/* files and strictly validates last-run.json entries', (t) => {
+  for (const stateFile of [
+    'state/approvals.jsonl',
+    'state/breach-reviews.jsonl',
+    'state/last-run.json',
+  ]) {
+    const v = copyFixtureVault(t);
+    fs.rmSync(path.join(v, stateFile));
+    const r = lintVault(v);
+    assert.equal(r.ok, false, `Expected failure when ${stateFile} is missing`);
+    assert.ok(
+      r.errors.some(
+        (e) => e.code === 'MISSING_REQUIRED_STATE_FILE' && e.path === stateFile
+      ),
+      `Expected MISSING_REQUIRED_STATE_FILE for ${stateFile}, got: ${JSON.stringify(r.errors)}`
+    );
+  }
+
+  const invalidLastRuns = [
+    ['ran_at null with [null]', { schema_version: 1, ran_at: null, results: [null] }],
+    [
+      'ran_at null with non-empty valid result',
+      {
+        schema_version: 1,
+        ran_at: null,
+        results: [{ check_id: 'c1', entity_id: 'acme-corp', state: 'PASS' }],
+      },
+    ],
+    [
+      'populated ran_at with [null]',
+      { schema_version: 1, ran_at: '2026-12-28T00:00:00Z', results: [null] },
+    ],
+    [
+      'invalid check state',
+      {
+        schema_version: 1,
+        ran_at: '2026-12-28T00:00:00Z',
+        results: [{ check_id: 'c1', entity_id: 'acme-corp', state: 'BOGUS' }],
+      },
+    ],
+    [
+      'wrong schema_version',
+      { schema_version: 2, ran_at: null, results: [] },
+    ],
+  ];
+
+  for (const [label, doc] of invalidLastRuns) {
+    const v = copyFixtureVault(t);
+    fs.writeFileSync(path.join(v, 'state/last-run.json'), `${JSON.stringify(doc, null, 2)}\n`);
+    const r = lintVault(v);
+    assert.equal(r.ok, false, `Expected failure for last-run.json case: ${label}`);
+    assert.ok(
+      r.errors.some((e) => e.guard === 'source_quarantine' && e.path === 'state/last-run.json'),
+      `Expected source_quarantine error on state/last-run.json for ${label}`
+    );
+  }
+
+  // Valid populated last-run.json must PASS
+  const vValid = copyFixtureVault(t);
+  fs.writeFileSync(
+    path.join(vValid, 'state/last-run.json'),
+    `${JSON.stringify(
+      {
+        schema_version: 1,
+        ran_at: '2026-12-28T00:00:00Z',
+        results: [{ check_id: 'c1', entity_id: 'acme-corp', state: 'PASS' }],
+      },
+      null,
+      2
+    )}\n`
+  );
+  const rValid = lintVault(vValid);
+  assert.equal(
+    rValid.ok,
+    true,
+    `Valid populated last-run.json should pass: ${JSON.stringify(rValid.errors)}`
+  );
+});
+
+test('B4: Guard #4 catches untracked lens files even when git status.showUntrackedFiles is no', (t) => {
+  const gitVault = initGitVault(t);
+  const cfg = spawnSync('git', ['-C', gitVault, 'config', 'status.showUntrackedFiles', 'no'], {
+    encoding: 'utf8',
+  });
+  assert.equal(cfg.status, 0, cfg.stderr);
+
+  fs.writeFileSync(
+    path.join(gitVault, 'lens/entities/new-entity.md'),
+    `# New Entity\n\n${CHECKS_MARKER_START}\n${CHECKS_MARKER_END}\n\n${OPERATOR_NOTES_HEADING}\n`,
+    'utf8'
+  );
+
+  const rDefault = lintVault(gitVault);
+  assert.equal(rDefault.ok, false);
+  assert.ok(
+    rDefault.errors.some(
+      (e) => e.guard === 'obsidian_safe_edit' && e.code === 'DIRTY_LENS_GIT'
+    )
+  );
+
+  const rMod = lintVault(gitVault, { modifyingLens: true });
+  assert.equal(rMod.ok, false);
+  assert.ok(
+    rMod.errors.some(
+      (e) => e.guard === 'obsidian_safe_edit' && e.code === 'DIRTY_LENS_GIT'
+    )
+  );
+});
+
+test('B5: unreadable vault file and directory fail closed with IO_READ_ERROR and valid CLI --json', (t) => {
+  if (typeof process.getuid === 'function' && process.getuid() === 0) {
+    t.skip('Skipping chmod 000 permission test under root UID 0');
+    return;
+  }
+
+  // Unreadable file
+  const vFile = copyFixtureVault(t);
+  const secretNote = path.join(vFile, 'unreadable-note.md');
+  fs.writeFileSync(secretNote, 'cannot read me\n', 'utf8');
+  fs.chmodSync(secretNote, 0o000);
+  try {
+    const rFile = lintVault(vFile);
+    assert.equal(rFile.ok, false);
+    assert.ok(
+      rFile.errors.some((e) => e.code === 'IO_READ_ERROR' && e.path === 'unreadable-note.md'),
+      `Expected IO_READ_ERROR for unreadable-note.md, got: ${JSON.stringify(rFile.errors)}`
+    );
+
+    const cliFile = runCli(['lint', vFile, '--json']);
+    assert.equal(cliFile.status, 1);
+    const parsedFile = JSON.parse(cliFile.stdout);
+    assert.equal(parsedFile.ok, false);
+    assert.ok(
+      parsedFile.errors.some((e) => e.code === 'IO_READ_ERROR' && e.path === 'unreadable-note.md')
+    );
+  } finally {
+    fs.chmodSync(secretNote, 0o644);
+  }
+
+  // Unreadable directory
+  const vDir = copyFixtureVault(t);
+  const blockedDir = path.join(vDir, 'blocked-dir');
+  fs.mkdirSync(blockedDir);
+  fs.writeFileSync(path.join(blockedDir, 'hidden.md'), 'hidden\n', 'utf8');
+  fs.chmodSync(blockedDir, 0o000);
+  try {
+    const rDir = lintVault(vDir);
+    assert.equal(rDir.ok, false);
+    assert.ok(
+      rDir.errors.some((e) => e.code === 'IO_READ_ERROR' && e.path === 'blocked-dir'),
+      `Expected IO_READ_ERROR for blocked-dir, got: ${JSON.stringify(rDir.errors)}`
+    );
+
+    const cliDir = runCli(['lint', vDir, '--json']);
+    assert.equal(cliDir.status, 1);
+    const parsedDir = JSON.parse(cliDir.stdout);
+    assert.equal(parsedDir.ok, false);
+    assert.ok(
+      parsedDir.errors.some((e) => e.code === 'IO_READ_ERROR' && e.path === 'blocked-dir')
+    );
+  } finally {
+    fs.chmodSync(blockedDir, 0o755);
+  }
+});

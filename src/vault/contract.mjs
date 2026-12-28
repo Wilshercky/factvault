@@ -52,6 +52,14 @@ export const BREACH_ACTIONS = Object.freeze([
   'clear',
 ]);
 
+export const CHECK_STATES = Object.freeze([
+  'PASS',
+  'BREACH',
+  'STALE',
+  'INCOMPLETE',
+  'TAMPER_OR_UNAPPROVED',
+]);
+
 export const CHECK_OPERATORS = Object.freeze([
   'gt',
   'gte',
@@ -89,6 +97,7 @@ const ACCOUNTING_BASIS_SET = new Set(ACCOUNTING_BASES);
 const CHECK_STATUS_SET = new Set(CHECK_STATUSES);
 const REPORTING_CADENCE_SET = new Set(REPORTING_CADENCES);
 const BREACH_ACTION_SET = new Set(BREACH_ACTIONS);
+const CHECK_STATE_SET = new Set(CHECK_STATES);
 const CHECK_OPERATOR_SET = new Set(CHECK_OPERATORS);
 const BINARY_AST_OPS = new Set(['add', 'sub', 'mul', 'div']);
 const UNARY_AST_OPS = new Set(['neg', 'abs']);
@@ -699,14 +708,10 @@ export function validateLastRunDocument(doc) {
   if (!isPlainObject(doc)) {
     return [{ code: 'INVALID_LAST_RUN_SCHEMA', message: 'last-run.json must contain a JSON object' }];
   }
-  if (
-    typeof doc.schema_version !== 'number' ||
-    !Number.isSafeInteger(doc.schema_version) ||
-    doc.schema_version <= 0
-  ) {
+  if (doc.schema_version !== 1) {
     errors.push({
       code: 'INVALID_SCHEMA_VERSION',
-      message: 'schema_version must be a positive integer',
+      message: 'schema_version must be 1',
     });
   }
   if (doc.ran_at !== null && !isValidIsoTimestamp(doc.ran_at)) {
@@ -720,6 +725,41 @@ export function validateLastRunDocument(doc) {
       code: 'INVALID_RESULTS_ARRAY',
       message: 'results must be an array',
     });
+    return errors;
+  }
+  if (doc.ran_at === null && doc.results.length > 0) {
+    errors.push({
+      code: 'UNEXPECTED_RESULTS_BEFORE_RUN',
+      message: 'results must be empty when ran_at is null',
+    });
+  }
+  for (let i = 0; i < doc.results.length; i += 1) {
+    const entry = doc.results[i];
+    if (!isPlainObject(entry)) {
+      errors.push({
+        code: 'INVALID_RESULT_ENTRY',
+        message: `results[${i}] must be a non-null plain JSON object`,
+      });
+      continue;
+    }
+    if (typeof entry.check_id !== 'string' || !RECORD_ID_REGEX.test(entry.check_id)) {
+      errors.push({
+        code: 'INVALID_CHECK_ID',
+        message: `results[${i}].check_id must be a valid non-empty identifier`,
+      });
+    }
+    if (!isValidEntityId(entry.entity_id)) {
+      errors.push({
+        code: 'INVALID_ENTITY_ID',
+        message: `results[${i}].entity_id must match canonical lowercase slug format`,
+      });
+    }
+    if (!CHECK_STATE_SET.has(entry.state)) {
+      errors.push({
+        code: 'INVALID_CHECK_STATE',
+        message: `results[${i}].state must be one of: ${CHECK_STATES.join(', ')}`,
+      });
+    }
   }
   return errors;
 }

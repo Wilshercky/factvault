@@ -89,16 +89,29 @@ const PRIVACY_CONTENT_RULES = Object.freeze([
   },
   {
     code: 'CREDENTIAL_ASSIGNMENT_DETECTED',
-    label: 'Explicit API key or token assignment',
+    label: 'Explicit credential or secret assignment',
     regex: new RegExp(
-      '\\b(?:' + 'api_key|api-key|secret_key|access_token|auth_token|private_key' + ')\\s*=\\s*[^\\s;,#]+',
-      'i'
+      '(?:^|[^A-Za-z0-9_\\-"\x27])(?:"(?:' +
+        'api_key|api-key|secret_key|secret-key|access_token|access-token|' +
+        'auth_token|auth-token|refresh_token|refresh-token|client_secret|client-secret|' +
+        'private_key|private-key|webhook_url|webhook-url|pass' +
+        'word|pass' +
+        'wd' +
+        ')"|\x27(?:' +
+        'api_key|api-key|secret_key|secret-key|access_token|access-token|' +
+        'auth_token|auth-token|refresh_token|refresh-token|client_secret|client-secret|' +
+        'private_key|private-key|webhook_url|webhook-url|pass' +
+        'word|pass' +
+        'wd' +
+        ')\x27|(?:' +
+        'api_key|api-key|secret_key|secret-key|access_token|access-token|' +
+        'auth_token|auth-token|refresh_token|refresh-token|client_secret|client-secret|' +
+        'private_key|private-key|webhook_url|webhook-url|pass' +
+        'word|pass' +
+        'wd' +
+        '))[ \\t]*[:=][ \\t]*(?:"[^"\\r\\n]*\\S[^"\\r\\n]*"|\x27[^\x27\\r\\n]*\\S[^\x27\\r\\n]*\x27|[^\\s;,#"\x27\\r\\n\\}\\]]+)',
+      'im'
     ),
-  },
-  {
-    code: 'CREDENTIAL_ASSIGNMENT_DETECTED',
-    label: 'Explicit password assignment',
-    regex: new RegExp('\\b' + 'pass' + 'word\\s*=\\s*[^\\s;,#]+', 'i'),
   },
   {
     code: 'CREDENTIAL_ASSIGNMENT_DETECTED',
@@ -186,12 +199,18 @@ function isInsideRoot(realRoot, targetRealPath) {
   );
 }
 
-function isBinaryBuffer(buf) {
-  const limit = Math.min(buf.length, 8192);
-  for (let i = 0; i < limit; i += 1) {
-    if (buf[i] === 0) return true;
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+const DOT_ENV_PREFIX_REGEX = /^\.env/i;
+
+function decodeScannableUtf8(buf) {
+  if (buf.includes(0)) {
+    return { ok: false, reason: 'contains NUL bytes' };
   }
-  return false;
+  try {
+    return { ok: true, text: UTF8_FATAL_DECODER.decode(buf) };
+  } catch {
+    return { ok: false, reason: 'invalid UTF-8 byte sequence' };
+  }
 }
 
 function dirKey(stat) {
@@ -201,7 +220,7 @@ function dirKey(stat) {
 function hasForbiddenFilename(name) {
   const lower = name.toLowerCase();
   if (FORBIDDEN_EXACT_NAMES.has(lower)) return true;
-  if (lower.startsWith('.env.')) return true;
+  if (DOT_ENV_PREFIX_REGEX.test(name)) return true;
   if (lower.startsWith('id_rsa') || lower.startsWith('id_ed25519')) return true;
   const ext = path.extname(lower);
   if (FORBIDDEN_EXTENSIONS.has(ext)) return true;
@@ -555,7 +574,7 @@ export function assertCleanLensGit(vaultRoot) {
 
   const statusCheck = spawnSync(
     'git',
-    ['-C', realRoot, 'status', '--porcelain', '--', 'lens'],
+    ['-C', realRoot, 'status', '--porcelain', '--untracked-files=all', '--', 'lens'],
     { encoding: 'utf8' }
   );
   if (statusCheck.error || statusCheck.status !== 0) {
@@ -670,13 +689,22 @@ export function lintVault(dirPath, options = {}) {
     let st;
     try {
       st = fs.lstatSync(fullDir);
-    } catch {
-      errors.push({
-        guard: GUARD_PATH,
-        path: relDir,
-        code: 'MISSING_REQUIRED_DIR',
-        message: `Missing required vault directory: ${relDir}`,
-      });
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        errors.push({
+          guard: GUARD_PATH,
+          path: relDir,
+          code: 'MISSING_REQUIRED_DIR',
+          message: `Missing required vault directory: ${relDir}`,
+        });
+      } else {
+        errors.push({
+          guard: GUARD_PATH,
+          path: relDir,
+          code: 'IO_READ_ERROR',
+          message: `Cannot inspect required directory "${relDir}" (${err?.code || 'ERR'}): ${err.message}`,
+        });
+      }
       continue;
     }
     if (st.isSymbolicLink() || !st.isDirectory()) {
@@ -693,13 +721,22 @@ export function lintVault(dirPath, options = {}) {
   let rulesStat = null;
   try {
     rulesStat = fs.lstatSync(rulesPath);
-  } catch {
-    errors.push({
-      guard: GUARD_PATH,
-      path: VAULT_RULES_FILENAME,
-      code: 'MISSING_VAULT_RULES',
-      message: `Missing required vault contract file: ${VAULT_RULES_FILENAME}`,
-    });
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      errors.push({
+        guard: GUARD_PATH,
+        path: VAULT_RULES_FILENAME,
+        code: 'MISSING_VAULT_RULES',
+        message: `Missing required vault contract file: ${VAULT_RULES_FILENAME}`,
+      });
+    } else {
+      errors.push({
+        guard: GUARD_PATH,
+        path: VAULT_RULES_FILENAME,
+        code: 'IO_READ_ERROR',
+        message: `Cannot inspect ${VAULT_RULES_FILENAME} (${err?.code || 'ERR'}): ${err.message}`,
+      });
+    }
   }
   if (rulesStat !== null) {
     if (rulesStat.isSymbolicLink() || !rulesStat.isFile()) {
@@ -709,13 +746,24 @@ export function lintVault(dirPath, options = {}) {
         code: 'INVALID_VAULT_RULES',
         message: `${VAULT_RULES_FILENAME} must be a regular file`,
       });
-    } else if (fs.readFileSync(rulesPath, 'utf8').trim().length === 0) {
-      errors.push({
-        guard: GUARD_PATH,
-        path: VAULT_RULES_FILENAME,
-        code: 'EMPTY_VAULT_RULES',
-        message: `${VAULT_RULES_FILENAME} must not be empty`,
-      });
+    } else {
+      try {
+        if (fs.readFileSync(rulesPath, 'utf8').trim().length === 0) {
+          errors.push({
+            guard: GUARD_PATH,
+            path: VAULT_RULES_FILENAME,
+            code: 'EMPTY_VAULT_RULES',
+            message: `${VAULT_RULES_FILENAME} must not be empty`,
+          });
+        }
+      } catch (err) {
+        errors.push({
+          guard: GUARD_PATH,
+          path: VAULT_RULES_FILENAME,
+          code: 'IO_READ_ERROR',
+          message: `Cannot read ${VAULT_RULES_FILENAME} (${err?.code || 'ERR'}): ${err.message}`,
+        });
+      }
     }
   }
 
@@ -726,6 +774,7 @@ export function lintVault(dirPath, options = {}) {
   const checkFiles = [];
   const lensFiles = [];
   const textCache = new Map();
+  const ioErrorPaths = new Set();
 
   const activeDirKeys = new Set([dirKey(rootStat)]);
 
@@ -740,7 +789,20 @@ export function lintVault(dirPath, options = {}) {
       return;
     }
 
-    const entries = fs.readdirSync(currentDir);
+    let entries;
+    try {
+      entries = fs.readdirSync(currentDir);
+    } catch (err) {
+      const dirRel = toPosixRelPath(realRoot, currentDir);
+      ioErrorPaths.add(dirRel);
+      errors.push({
+        guard: GUARD_PATH,
+        path: dirRel,
+        code: 'IO_READ_ERROR',
+        message: `Cannot read directory "${dirRel}" (${err?.code || 'ERR'}): ${err.message}`,
+      });
+      return;
+    }
     entries.sort((a, b) => a.localeCompare(b));
 
     for (const name of entries) {
@@ -846,9 +908,30 @@ export function lintVault(dirPath, options = {}) {
             (parts.length === 2 && parts[0] === 'checks') ||
             (parts.length === 3 && parts[0] === 'lens' && parts[1] === 'entities');
           if (isStructured) {
-            const buf = fs.readFileSync(resolved);
-            if (!isBinaryBuffer(buf)) {
-              textCache.set(relPath, buf.toString('utf8'));
+            let buf;
+            try {
+              buf = fs.readFileSync(resolved);
+            } catch (err) {
+              ioErrorPaths.add(relPath);
+              errors.push({
+                guard: GUARD_PATH,
+                path: relPath,
+                code: 'IO_READ_ERROR',
+                message: `Cannot read symlinked file "${relPath}" (${err?.code || 'ERR'}): ${err.message}`,
+              });
+              continue;
+            }
+            const decoded = decodeScannableUtf8(buf);
+            if (decoded.ok) {
+              textCache.set(relPath, decoded.text);
+            } else {
+              errors.push({
+                guard: GUARD_PRIVACY,
+                path: relPath,
+                code: 'UNSCANNABLE_BINARY_FILE',
+                message: `Binary or non-UTF-8 file cannot be verified cleanly (${decoded.reason}): ${relPath}`,
+              });
+              scanPrivacyContent(relPath, buf.toString('latin1'), errors);
             }
             if (parts[0] === 'world' && parts[1] === 'entities' && name.endsWith('.json')) {
               const id = name.slice(0, -5);
@@ -901,12 +984,32 @@ export function lintVault(dirPath, options = {}) {
 
       checkStructuredFilename(relPath, false, errors);
 
-      const buf = fs.readFileSync(fullPath);
+      let buf;
+      try {
+        buf = fs.readFileSync(fullPath);
+      } catch (err) {
+        ioErrorPaths.add(relPath);
+        errors.push({
+          guard: GUARD_PATH,
+          path: relPath,
+          code: 'IO_READ_ERROR',
+          message: `Cannot read file "${relPath}" (${err?.code || 'ERR'}): ${err.message}`,
+        });
+        continue;
+      }
       stats.filesScanned += 1;
-      if (!isBinaryBuffer(buf)) {
-        const text = buf.toString('utf8');
-        textCache.set(relPath, text);
-        scanPrivacyContent(relPath, text, errors);
+      const decoded = decodeScannableUtf8(buf);
+      if (decoded.ok) {
+        textCache.set(relPath, decoded.text);
+        scanPrivacyContent(relPath, decoded.text, errors);
+      } else {
+        errors.push({
+          guard: GUARD_PRIVACY,
+          path: relPath,
+          code: 'UNSCANNABLE_BINARY_FILE',
+          message: `Binary or non-UTF-8 file cannot be verified cleanly (${decoded.reason}): ${relPath}`,
+        });
+        scanPrivacyContent(relPath, buf.toString('latin1'), errors);
       }
 
       const parts = relPath.split('/');
@@ -1186,13 +1289,28 @@ export function lintVault(dirPath, options = {}) {
     }
   }
 
-  // Validate state/* files when present
+  // Validate required state/* files (fail closed if missing, unreadable, or invalid)
   for (const stateRel of Object.values(STATE_FILES)) {
     const stateFull = path.join(realRoot, ...stateRel.split('/'));
     let st = null;
     try {
       st = fs.lstatSync(stateFull);
-    } catch {
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        errors.push({
+          guard: GUARD_PATH,
+          path: stateRel,
+          code: 'MISSING_REQUIRED_STATE_FILE',
+          message: `Missing required state file: ${stateRel}`,
+        });
+      } else if (!ioErrorPaths.has(stateRel)) {
+        errors.push({
+          guard: GUARD_PATH,
+          path: stateRel,
+          code: 'IO_READ_ERROR',
+          message: `Cannot inspect required state file "${stateRel}" (${err?.code || 'ERR'}): ${err.message}`,
+        });
+      }
       continue;
     }
     if (!st.isFile() || st.isSymbolicLink()) {
@@ -1202,7 +1320,7 @@ export function lintVault(dirPath, options = {}) {
         code: 'INVALID_STATE_FILE',
         message: `State file "${stateRel}" must be a regular UTF-8 file`,
       });
-    } else if (!textCache.has(stateRel)) {
+    } else if (!textCache.has(stateRel) && !ioErrorPaths.has(stateRel)) {
       errors.push({
         guard: GUARD_QUARANTINE,
         path: stateRel,

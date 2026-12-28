@@ -58,7 +58,15 @@ function handleInit(rest) {
     usageError('init requires a target <dir> argument.');
   }
 
-  const result = initVault(targetDir);
+  let result;
+  try {
+    result = initVault(targetDir);
+  } catch (err) {
+    process.stderr.write(
+      `factvault init: FAIL (UNEXPECTED_ERROR): ${err?.message || String(err)}\n`
+    );
+    process.exit(1);
+  }
   if (!result.ok) {
     process.stderr.write(`factvault init: FAIL (${result.code}): ${result.error}\n`);
     process.exit(1);
@@ -101,7 +109,24 @@ function handleLint(rest) {
     usageError('lint requires a target <dir> argument.');
   }
 
-  const result = lintVault(targetDir, { modifyingLens });
+  let result;
+  try {
+    result = lintVault(targetDir, { modifyingLens });
+  } catch (err) {
+    result = {
+      ok: false,
+      vaultRoot: null,
+      errors: [
+        {
+          guard: 'runtime',
+          path: '.',
+          code: 'UNEXPECTED_ERROR',
+          message: err?.message || String(err),
+        },
+      ],
+      stats: null,
+    };
+  }
 
   if (jsonOutput) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
