@@ -1,0 +1,18 @@
+{
+  "name": "factvault",
+  "version": "0.0.1",
+  "description": "Zero-dependency Node >=22 ESM exact-decimal research vault and deterministic SHA-256 human-gated thesis checker",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "factvault": "./bin/factvault.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "lint": "node scripts/clean-room-guard.mjs",
+    "check": "make check"
+  }
+}

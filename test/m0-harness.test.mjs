@@ -1,0 +1,266 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { runGuard } from '../scripts/clean-room-guard.mjs';
+
+const REPO_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..'
+);
+const CLI_PATH = path.join(REPO_ROOT, 'bin', 'factvault.mjs');
+
+const FIXTURE_FILES = [
+  'LICENSE',
+  'package.json',
+  'README.md',
+  'GLOSSARY.md',
+  'AGENTS.md',
+  'Makefile',
+  '.github/workflows/ci.yml',
+  'docs/adr/0001-split-mutability-public-vault.md',
+  'docs/adr/0002-sha256-human-gated-checks.md',
+  'docs/adr/0003-zero-dep-node-bigint-decimal-engine.md',
+  'bin/factvault.mjs',
+  'scripts/clean-room-guard.mjs',
+];
+
+function createValidFixture(t) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'factvault-m0-'));
+  t.after(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  for (const relPath of FIXTURE_FILES) {
+    const srcPath = path.join(REPO_ROOT, relPath);
+    const destPath = path.join(tmpDir, relPath);
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    fs.copyFileSync(srcPath, destPath);
+  }
+
+  const baseline = runGuard(tmpDir);
+  assert.equal(
+    baseline.ok,
+    true,
+    `Baseline fixture should pass: ${baseline.errors.join('; ')}`
+  );
+  return tmpDir;
+}
+
+test('runGuard passes on repository root', () => {
+  const result = runGuard(REPO_ROOT);
+  assert.equal(result.ok, true, `Unexpected guard errors: ${result.errors.join('; ')}`);
+  assert.equal(result.errors.length, 0);
+});
+
+test('runGuard fails closed when package.json declares dependencies', (t) => {
+  const tmpDir = createValidFixture(t);
+  const pkgPath = path.join(tmpDir, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  pkg.dependencies = { 'synthetic-pkg': '^1.0.0' };
+  fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2));
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.includes('dependencies')));
+});
+
+test('runGuard fails closed when package.json declares devDependencies', (t) => {
+  const tmpDir = createValidFixture(t);
+  const pkgPath = path.join(tmpDir, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  pkg.devDependencies = {};
+  fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2));
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.includes('devDependencies')));
+});
+
+test('runGuard fails closed when node_modules or package-lock.json is present', (t) => {
+  const tmpDir = createValidFixture(t);
+  fs.mkdirSync(path.join(tmpDir, 'node_modules'), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, 'package-lock.json'), '{}\n');
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.includes('node_modules')));
+  assert.ok(result.errors.some((e) => e.includes('package-lock.json')));
+});
+
+test('runGuard fails closed when a .env file is added', (t) => {
+  const tmpDir = createValidFixture(t);
+  fs.writeFileSync(path.join(tmpDir, '.env'), 'SYNTHETIC=1\n');
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.includes('.env')));
+});
+
+test('runGuard fails closed when a synthetic secret token is present', (t) => {
+  const tmpDir = createValidFixture(t);
+  const syntheticToken = 'gh' + 'p_' + 'a'.repeat(36);
+  fs.writeFileSync(
+    path.join(tmpDir, 'notes.md'),
+    `Synthetic token: ${syntheticToken}\n`
+  );
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.includes('GitHub')));
+});
+
+test('runGuard fails closed when a local user path leak is present', (t) => {
+  const tmpDir = createValidFixture(t);
+  const syntheticLeak = '/Us' + 'ers/example/secret.txt';
+  fs.writeFileSync(
+    path.join(tmpDir, 'notes.md'),
+    `Path leak: ${syntheticLeak}\n`
+  );
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.includes('home path leak')));
+});
+
+test('runGuard fails closed on dynamic code execution in src/ or bin/', (t) => {
+  const tmpDir = createValidFixture(t);
+  fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+  const badEval = 'ev' + 'al("1 + 1");\n';
+  const badFn = 'const fn = new ' + 'Func' + 'tion("return 1");\n';
+  fs.writeFileSync(path.join(tmpDir, 'src', 'bad-eval.mjs'), badEval);
+  fs.writeFileSync(path.join(tmpDir, 'bin', 'bad-fn.mjs'), badFn);
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.includes('src/bad-eval.mjs')));
+  assert.ok(result.errors.some((e) => e.includes('bin/bad-fn.mjs')));
+});
+
+test('runGuard does not false-positive on benign identifiers like retrieval()', (t) => {
+  const tmpDir = createValidFixture(t);
+  fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpDir, 'src', 'benign.mjs'),
+    'export function retrieval(x) { return x; }\nconst v = retrieval(1);\nexport { v };\n'
+  );
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, true, `Unexpected guard errors: ${result.errors.join('; ')}`);
+});
+
+test('runGuard fails closed on network imports or calls in src/', (t) => {
+  const tmpDir = createValidFixture(t);
+  fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+  const badNetImport = 'import https from "node:' + 'https";\n';
+  const badNetCall = 'const res = ' + 'fet' + 'ch("https://example.invalid");\n';
+  fs.writeFileSync(path.join(tmpDir, 'src', 'net-import.mjs'), badNetImport);
+  fs.writeFileSync(path.join(tmpDir, 'src', 'net-call.mjs'), badNetCall);
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.includes('src/net-import.mjs')));
+  assert.ok(result.errors.some((e) => e.includes('src/net-call.mjs')));
+});
+
+test('runGuard fails closed when a required ADR is missing', (t) => {
+  const tmpDir = createValidFixture(t);
+  fs.rmSync(path.join(tmpDir, 'docs/adr/0002-sha256-human-gated-checks.md'));
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.errors.some((e) =>
+      e.includes('docs/adr/0002-sha256-human-gated-checks.md')
+    )
+  );
+});
+
+test('runGuard fails closed when a canonical term is removed from GLOSSARY.md', (t) => {
+  const tmpDir = createValidFixture(t);
+  const glossaryPath = path.join(tmpDir, 'GLOSSARY.md');
+  const updated = fs
+    .readFileSync(glossaryPath, 'utf8')
+    .replaceAll('Check State', 'Status Flag');
+  fs.writeFileSync(glossaryPath, updated);
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.includes('Check State')));
+});
+
+test('runGuard fails closed when a symlink escapes the repository root', (t) => {
+  const tmpDir = createValidFixture(t);
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'factvault-out-'));
+  t.after(() => {
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  });
+  const outsideFile = path.join(outsideDir, 'outside.txt');
+  fs.writeFileSync(outsideFile, 'outside\n');
+  fs.symlinkSync(outsideFile, path.join(tmpDir, 'escape-link.txt'));
+
+  const result = runGuard(tmpDir);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.includes('escape-link.txt')));
+});
+
+test('CLI supports --help, -h, --version, -v and rejects unknown flags/commands', () => {
+  const helpRes = spawnSync(process.execPath, [CLI_PATH, '--help'], {
+    encoding: 'utf8',
+  });
+  assert.equal(helpRes.status, 0);
+  for (const cmd of [
+    'init',
+    'lint',
+    'check',
+    'check activate',
+    'render-lens',
+    'breach',
+    'ingest',
+  ]) {
+    assert.ok(
+      helpRes.stdout.includes(cmd),
+      `Expected --help output to mention "${cmd}"`
+    );
+  }
+
+  const shortHelpRes = spawnSync(process.execPath, [CLI_PATH, '-h'], {
+    encoding: 'utf8',
+  });
+  assert.equal(shortHelpRes.status, 0);
+  assert.equal(shortHelpRes.stdout, helpRes.stdout);
+
+  const versionRes = spawnSync(process.execPath, [CLI_PATH, '--version'], {
+    encoding: 'utf8',
+  });
+  assert.equal(versionRes.status, 0);
+  assert.match(versionRes.stdout.trim(), /^factvault 0\.0\.1$/);
+
+  const shortVersionRes = spawnSync(process.execPath, [CLI_PATH, '-v'], {
+    encoding: 'utf8',
+  });
+  assert.equal(shortVersionRes.status, 0);
+  assert.equal(shortVersionRes.stdout, versionRes.stdout);
+
+  const unknownFlagRes = spawnSync(process.execPath, [CLI_PATH, '--bogus'], {
+    encoding: 'utf8',
+  });
+  assert.notEqual(unknownFlagRes.status, 0);
+  assert.match(unknownFlagRes.stderr, /--help/);
+
+  const unknownCmdRes = spawnSync(process.execPath, [CLI_PATH, 'unknown-cmd'], {
+    encoding: 'utf8',
+  });
+  assert.notEqual(unknownCmdRes.status, 0);
+  assert.match(unknownCmdRes.stderr, /--help/);
+
+  const noArgsRes = spawnSync(process.execPath, [CLI_PATH], {
+    encoding: 'utf8',
+  });
+  assert.notEqual(noArgsRes.status, 0);
+  assert.match(noArgsRes.stderr, /--help/);
+});
