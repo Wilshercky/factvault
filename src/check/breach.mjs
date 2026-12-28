@@ -135,8 +135,8 @@ export function recordBreachReview(dirPath, action, checkId, options = {}) {
     }
   }
 
-  // Verify check_id exists (and is unique) in checks/*.checks.json
-  const checksRes = loadAllChecksDocuments(realRoot, { allowLeafSymlink: true });
+  // Verify check_id exists (and is unique) in checks/*.checks.json (no symlinks allowed)
+  const checksRes = loadAllChecksDocuments(realRoot);
   if (!checksRes.ok) {
     return failBreach(checksRes.code, checksRes.message, {
       vaultRoot: realRoot,

@@ -20,6 +20,7 @@ export {
   STATE_FILES,
   VAULT_DIRS,
   VAULT_RULES_FILENAME,
+  getCadenceFreshnessCeiling,
   isPlainObject,
   isSafeFilename,
   isSafeRelativePath,

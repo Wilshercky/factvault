@@ -5,24 +5,24 @@ import {
 } from '../vault/contract.mjs';
 import { parseJsonlStrict, readConfinedUtf8 } from './vault-io.mjs';
 
-const MS_PER_DAY = 86_400_000;
+/**
+ * Exact proleptic Gregorian civil-date to integer day number (1970-01-01 = 0).
+ * Avoids JS Date.UTC two-digit year legacy mapping (years 1..99 -> 1901..1999).
+ */
+function daysFromCivil(year, month, day) {
+  const y = month <= 2 ? year - 1 : year;
+  const era = Math.floor(y / 400);
+  const yoe = y - era * 400;
+  const doy = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+  return era * 146097 + doe - 719468;
+}
 
-const FATAL_IO_CODES = new Set([
-  'IO_READ_ERROR',
-  'SYMLINK_ESCAPE',
-  'BROKEN_SYMLINK',
-  'SYMLINK_CYCLE',
-  'SYMLINK_NOT_ALLOWED',
-  'INVALID_FILE_TYPE',
-  'INVALID_FILENAME',
-  'NOT_A_DIRECTORY',
-]);
-
-function parseUtcMidnightMs(isoDate) {
+function parseIsoDayNumber(isoDate) {
   const year = parseInt(isoDate.slice(0, 4), 10);
   const month = parseInt(isoDate.slice(5, 7), 10);
   const day = parseInt(isoDate.slice(8, 10), 10);
-  return Date.UTC(year, month - 1, day);
+  return daysFromCivil(year, month, day);
 }
 
 export function computeDaysBetweenIsoDates(fromIsoDate, toIsoDate) {
@@ -32,7 +32,7 @@ export function computeDaysBetweenIsoDates(fromIsoDate, toIsoDate) {
   if (!isValidIsoDate(toIsoDate)) {
     throw new RangeError(`Invalid ISO date: "${String(toIsoDate)}"`);
   }
-  return (parseUtcMidnightMs(toIsoDate) - parseUtcMidnightMs(fromIsoDate)) / MS_PER_DAY;
+  return parseIsoDayNumber(toIsoDate) - parseIsoDayNumber(fromIsoDate);
 }
 
 /**
@@ -220,13 +220,15 @@ export function selectActiveFact(activeByMetric, metric, periodEnd) {
 
 /**
  * Loads and resolves `world/facts/<entityId>.jsonl` ONLY.
- * Strictly quarantined from `world/claims/` (never opened or referenced).
+ * Strictly quarantined from `world/claims/` (never opened or referenced)
+ * and rejects symlinks, invalid UTF-8, malformed JSONL, and schema-invalid lines
+ * as fatal vault corruption.
  */
 export function loadEntityFacts(realRoot, entityId) {
   if (!isValidEntityId(entityId)) {
     return {
       ok: false,
-      fatal: false,
+      fatal: true,
       code: 'INVALID_ENTITY_ID',
       path: 'world/facts',
       message: `Invalid entity_id "${String(entityId)}"`,
@@ -236,13 +238,13 @@ export function loadEntityFacts(realRoot, entityId) {
   const relPath = `world/facts/${entityId}.jsonl`;
   const readRes = readConfinedUtf8(realRoot, ['world', 'facts', `${entityId}.jsonl`], {
     mustExist: false,
-    allowLeafSymlink: true,
+    allowLeafSymlink: false,
   });
 
   if (!readRes.ok) {
     return {
       ok: false,
-      fatal: FATAL_IO_CODES.has(readRes.code),
+      fatal: true,
       code: readRes.code,
       path: readRes.path || relPath,
       message: readRes.message,
@@ -263,11 +265,24 @@ export function loadEntityFacts(realRoot, entityId) {
   if (!parsed.ok) {
     return {
       ok: false,
-      fatal: false,
+      fatal: true,
       code: parsed.code,
       path: parsed.path,
       message: parsed.message,
     };
+  }
+
+  for (const { lineNum, record } of parsed.entries) {
+    const errs = validateFactRecord(record, entityId);
+    if (errs.length > 0) {
+      return {
+        ok: false,
+        fatal: true,
+        code: errs[0].code,
+        path: `${relPath}:${lineNum}`,
+        message: `${relPath}:${lineNum}: ${errs[0].message}`,
+      };
+    }
   }
 
   const records = parsed.entries.map((e) => e.record);

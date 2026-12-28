@@ -3,9 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
+  getCadenceFreshnessCeiling,
   isSafeFilename,
   isValidEntityId,
   validateChecksDocument,
+  validateEntityRecord,
 } from '../vault/contract.mjs';
 
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
@@ -400,9 +402,7 @@ export function checkWritableFileConfined(realRoot, relSegments) {
  * through the vault path/symlink fence, failing closed on any unreadable,
  * escaping, malformed, or duplicate-check-id document.
  */
-export function loadAllChecksDocuments(realRoot, options = {}) {
-  const { allowLeafSymlink = true } = options;
-
+export function loadAllChecksDocuments(realRoot) {
   const checksDir = resolveConfinedPath(realRoot, ['checks'], {
     mustExist: true,
     expectType: 'dir',
@@ -455,7 +455,7 @@ export function loadAllChecksDocuments(realRoot, options = {}) {
 
     const readRes = readConfinedUtf8(realRoot, ['checks', name], {
       mustExist: true,
-      allowLeafSymlink,
+      allowLeafSymlink: false,
     });
     if (!readRes.ok) return readRes;
 
@@ -506,4 +506,87 @@ export function loadAllChecksDocuments(realRoot, options = {}) {
   }
 
   return { ok: true, documents };
+}
+
+/**
+ * Loads and validates `world/entities/<entityId>.json` strictly without symlinks,
+ * returning the entity record and its reporting-cadence freshness SLA ceiling.
+ */
+export function loadEntityRecord(realRoot, entityId) {
+  if (!isValidEntityId(entityId)) {
+    return {
+      ok: false,
+      fatal: true,
+      code: 'INVALID_ENTITY_ID',
+      path: 'world/entities',
+      message: `Invalid entity_id "${String(entityId)}"`,
+    };
+  }
+
+  const relPath = `world/entities/${entityId}.json`;
+  const readRes = readConfinedUtf8(realRoot, ['world', 'entities', `${entityId}.json`], {
+    mustExist: false,
+    allowLeafSymlink: false,
+  });
+
+  if (!readRes.ok) {
+    return {
+      ok: false,
+      fatal: true,
+      code: readRes.code,
+      path: readRes.path || relPath,
+      message: readRes.message,
+    };
+  }
+
+  if (!readRes.exists) {
+    return {
+      ok: false,
+      fatal: false,
+      code: 'MISSING_ENTITY',
+      path: relPath,
+      message: `Missing entity identity file: ${relPath}`,
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(readRes.text);
+  } catch (err) {
+    return {
+      ok: false,
+      fatal: true,
+      code: 'MALFORMED_JSON',
+      path: relPath,
+      message: `Malformed JSON in ${relPath}: ${err.message}`,
+    };
+  }
+
+  const errs = validateEntityRecord(parsed, entityId);
+  if (errs.length > 0) {
+    return {
+      ok: false,
+      fatal: true,
+      code: errs[0].code,
+      path: relPath,
+      message: `${relPath}: ${errs[0].message}`,
+    };
+  }
+
+  const cadenceMaxDays = getCadenceFreshnessCeiling(parsed.reporting_cadence);
+  if (cadenceMaxDays === null) {
+    return {
+      ok: false,
+      fatal: false,
+      code: 'UNSUPPORTED_REPORTING_CADENCE',
+      path: relPath,
+      message: `Entity "${entityId}" reporting_cadence "${String(parsed.reporting_cadence)}" has no supported freshness SLA ceiling`,
+    };
+  }
+
+  return {
+    ok: true,
+    entity: parsed,
+    cadenceMaxDays,
+  };
 }

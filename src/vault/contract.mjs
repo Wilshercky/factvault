@@ -85,6 +85,22 @@ export const FRESHNESS_SLA_DEFAULTS = Object.freeze({
   'semi-annual': 210,
 });
 
+export function getCadenceFreshnessCeiling(cadence) {
+  if (typeof cadence !== 'string') return null;
+  if (Object.hasOwn(FRESHNESS_SLA_DEFAULTS, cadence)) {
+    return FRESHNESS_SLA_DEFAULTS[cadence];
+  }
+  return null;
+}
+
+const FORBIDDEN_CLAIM_FIELDS_IN_FACT = Object.freeze([
+  'claim_id',
+  'source_type',
+  'recorded_at',
+  'summary',
+  'status',
+]);
+
 export const OPERATOR_NOTES_HEADING = '## Operator Notes';
 export const CHECKS_MARKER_START = '<!-- cli:checks:start -->';
 export const CHECKS_MARKER_END = '<!-- cli:checks:end -->';
@@ -444,6 +460,14 @@ export function validateFactRecord(record, expectedEntityId) {
   const errors = [];
   if (!isPlainObject(record)) {
     return [{ code: 'INVALID_FACT_SCHEMA', message: 'Fact record must be a JSON object' }];
+  }
+  for (const forbiddenField of FORBIDDEN_CLAIM_FIELDS_IN_FACT) {
+    if (Object.hasOwn(record, forbiddenField)) {
+      errors.push({
+        code: 'CLAIM_FIELD_IN_FACT',
+        message: `Fact record must not contain quarantined claim field "${forbiddenField}"`,
+      });
+    }
   }
   if (typeof record.fact_id !== 'string' || !RECORD_ID_REGEX.test(record.fact_id)) {
     errors.push({

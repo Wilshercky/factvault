@@ -1218,3 +1218,323 @@ test('CLI check --json drains >64KB piped stdout cleanly without truncation', (t
   assert.equal(parsed.summary.BREACH, 1);
   assert.equal(lintVault(vault).ok, true);
 });
+
+
+// --- 10. Round-1 Blind Review Regression Tests (B1-B5, C1-C2) ---
+
+test('B1: world/facts symlink into world/claims and claim-shaped records in world/facts fail closed in both check and lint', (t) => {
+  // Repro 1: world/facts/acme-corp.jsonl -> ../claims/acme-corp.jsonl carrying dual fact+claim fields
+  const vSym = copyFixtureVault(t);
+  const claimsPath = path.join(vSym, 'world/claims/acme-corp.jsonl');
+  const factsPath = path.join(vSym, 'world/facts/acme-corp.jsonl');
+
+  const poisonedClaims = [
+    {
+      claim_id: 'acme-disputed-debt-1',
+      entity_id: 'acme-corp',
+      recorded_at: '2026-11-12T10:30:00Z',
+      source_type: 'commentary',
+      summary: 'Disputed commentary masquerading as net_debt.',
+      status: 'disputed',
+      fact_id: 'acme-fake-debt',
+      metric: 'net_debt',
+      value: '840000000.00',
+      currency: 'USD',
+      accounting_basis: 'us-gaap',
+      provenance_tier: 'primary_xbrl',
+      period_end: '2026-09-30',
+      filed_at: '2026-10-28',
+      source: {
+        url: 'https://example.invalid/acme-corp/commentary',
+        title: 'Disputed Commentary',
+        locator: 'Paragraph 1',
+      },
+    },
+    {
+      claim_id: 'acme-disputed-ebitda-1',
+      entity_id: 'acme-corp',
+      recorded_at: '2026-11-12T10:31:00Z',
+      source_type: 'commentary',
+      summary: 'Disputed commentary masquerading as ebitda.',
+      status: 'disputed',
+      fact_id: 'acme-fake-ebitda',
+      metric: 'ebitda',
+      value: '210000000.00',
+      currency: 'USD',
+      accounting_basis: 'us-gaap',
+      provenance_tier: 'primary_xbrl',
+      period_end: '2026-09-30',
+      filed_at: '2026-10-28',
+      source: {
+        url: 'https://example.invalid/acme-corp/commentary',
+        title: 'Disputed Commentary',
+        locator: 'Paragraph 2',
+      },
+    },
+  ];
+  fs.writeFileSync(
+    claimsPath,
+    `${poisonedClaims.map((r) => JSON.stringify(r)).join('\n')}\n`,
+    'utf8'
+  );
+  fs.rmSync(factsPath);
+  fs.symlinkSync('../claims/acme-corp.jsonl', factsPath);
+
+  const lastRunBefore = fs.readFileSync(path.join(vSym, 'state/last-run.json'), 'utf8');
+
+  const chkCli = runCli(['check', vSym, '--as-of', '2026-12-28', '--json']);
+  assert.equal(chkCli.status, 1);
+  const chkParsed = JSON.parse(chkCli.stdout);
+  assert.equal(chkParsed.ok, false);
+  assert.equal(chkParsed.code, 'SYMLINK_NOT_ALLOWED');
+  assert.equal(fs.readFileSync(path.join(vSym, 'state/last-run.json'), 'utf8'), lastRunBefore);
+
+  const lintCli = runCli(['lint', vSym, '--json']);
+  assert.equal(lintCli.status, 1);
+  const lintParsed = JSON.parse(lintCli.stdout);
+  assert.equal(lintParsed.ok, false);
+  assert.ok(lintParsed.errors.some((e) => e.code === 'SYMLINK_NOT_ALLOWED'));
+
+  // Repro 2: Claim-shaped record placed directly inside regular world/facts/acme-corp.jsonl
+  const vClaimInFact = copyFixtureVault(t);
+  fs.appendFileSync(
+    path.join(vClaimInFact, 'world/facts/acme-corp.jsonl'),
+    `${JSON.stringify(poisonedClaims[0])}\n`,
+    'utf8'
+  );
+  const lastRunBefore2 = fs.readFileSync(path.join(vClaimInFact, 'state/last-run.json'), 'utf8');
+
+  const chkClaimCli = runCli(['check', vClaimInFact, '--as-of', '2026-12-28', '--json']);
+  assert.equal(chkClaimCli.status, 1);
+  const chkClaimParsed = JSON.parse(chkClaimCli.stdout);
+  assert.equal(chkClaimParsed.ok, false);
+  assert.equal(chkClaimParsed.code, 'CLAIM_FIELD_IN_FACT');
+  assert.equal(
+    fs.readFileSync(path.join(vClaimInFact, 'state/last-run.json'), 'utf8'),
+    lastRunBefore2
+  );
+
+  const lintClaimRes = lintVault(vClaimInFact);
+  assert.equal(lintClaimRes.ok, false);
+  assert.ok(lintClaimRes.errors.some((e) => e.code === 'CLAIM_FIELD_IN_FACT'));
+});
+
+test('B2: CLI option parser rejects missing values before flags (--ref --json, --note --json) with exit 1 and zero vault mutations', (t) => {
+  const vault = copyFixtureVault(t);
+  const approvalsPath = path.join(vault, 'state/approvals.jsonl');
+  const checksPath = path.join(vault, 'checks/acme-corp.checks.json');
+  const reviewsPath = path.join(vault, 'state/breach-reviews.jsonl');
+
+  const approvalsBefore = fs.readFileSync(approvalsPath, 'utf8');
+  const checksBefore = fs.readFileSync(checksPath, 'utf8');
+  const reviewsBefore = fs.readFileSync(reviewsPath, 'utf8');
+
+  const actRes = runCli([
+    'check',
+    'activate',
+    vault,
+    'acme-stale-ocf-check',
+    '--ref',
+    '--json',
+  ]);
+  assert.equal(actRes.status, 1);
+  const actJson = JSON.parse(actRes.stdout);
+  assert.equal(actJson.ok, false);
+  assert.equal(actJson.code, 'MISSING_OPTION_VALUE');
+
+  const breachRes = runCli([
+    'breach',
+    'confirm',
+    vault,
+    'nordic-ebit-margin',
+    '--note',
+    '--json',
+  ]);
+  assert.equal(breachRes.status, 1);
+  const breachJson = JSON.parse(breachRes.stdout);
+  assert.equal(breachJson.ok, false);
+  assert.equal(breachJson.code, 'MISSING_OPTION_VALUE');
+
+  const asOfRes = runCli(['check', vault, '--as-of', '--json']);
+  assert.equal(asOfRes.status, 1);
+  const asOfJson = JSON.parse(asOfRes.stdout);
+  assert.equal(asOfJson.ok, false);
+  assert.equal(asOfJson.code, 'MISSING_OPTION_VALUE');
+
+  // Verify zero mutations occurred
+  assert.equal(fs.readFileSync(approvalsPath, 'utf8'), approvalsBefore);
+  assert.equal(fs.readFileSync(checksPath, 'utf8'), checksBefore);
+  assert.equal(fs.readFileSync(reviewsPath, 'utf8'), reviewsBefore);
+});
+
+test('B3: misspelled check status ("actve") fails closed with exit 1, ok:false, and leaves state/last-run.json untouched', (t) => {
+  const vault = copyFixtureVault(t);
+  const lastRunPath = path.join(vault, 'state/last-run.json');
+  const lastRunBefore = fs.readFileSync(lastRunPath, 'utf8');
+
+  const acmePath = path.join(vault, 'checks/acme-corp.checks.json');
+  const acmeDoc = readJson(acmePath);
+  acmeDoc.checks[0].status = 'actve';
+  writeJson(acmePath, acmeDoc);
+
+  const cliRes = runCli(['check', vault, '--as-of', '2026-12-28', '--json']);
+  assert.equal(cliRes.status, 1);
+  const parsed = JSON.parse(cliRes.stdout);
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.code, 'INVALID_CHECK_STATUS');
+  assert.equal(fs.readFileSync(lastRunPath, 'utf8'), lastRunBefore);
+});
+
+test('B4: cadence freshness SLA ceiling (120d quarterly / 210d semi-annual) and future period_end lookahead fail closed', (t) => {
+  // Repro 1a: check activate and lintVault reject freshness_sla_days=365 on quarterly entity
+  const vSla = copyFixtureVault(t);
+  const acmePath = path.join(vSla, 'checks/acme-corp.checks.json');
+  const acmeDoc = readJson(acmePath);
+  acmeDoc.checks[0].freshness_sla_days = 365;
+  writeJson(acmePath, acmeDoc);
+
+  const actBlocked = activateCheck(vSla, 'acme-net-debt-ratio', { ref: 'try-365' });
+  assert.equal(actBlocked.ok, false);
+  assert.equal(actBlocked.code, 'FRESHNESS_SLA_EXCEEDS_CADENCE_CEILING');
+
+  const lintBlocked = lintVault(vSla);
+  assert.equal(lintBlocked.ok, false);
+  assert.ok(lintBlocked.errors.some((e) => e.code === 'FRESHNESS_SLA_EXCEEDS_CADENCE_CEILING'));
+
+  // Repro 1b: even if manually approved in state/approvals.jsonl, check at 121d (2027-02-26) returns STALE, never PASS
+  const manualHash = computeSpecHash(acmeDoc.checks[0]);
+  fs.appendFileSync(
+    path.join(vSla, 'state/approvals.jsonl'),
+    `${JSON.stringify({
+      check_id: 'acme-net-debt-ratio',
+      spec_hash: manualHash,
+      approver: 'synthetic-manual',
+      approval_ref: 'manual-365',
+      approved_at: '2026-12-28T00:00:00Z',
+    })}\n`,
+    'utf8'
+  );
+  const eval121 = evaluateVaultChecks(vSla, { asOf: '2027-02-26' });
+  assert.equal(eval121.ok, true);
+  const acme121 = eval121.results.find((r) => r.check_id === 'acme-net-debt-ratio');
+  assert.equal(acme121.state, 'STALE');
+  assert.equal(acme121.freshness_sla_days, 120);
+  assert.equal(acme121.max_age_days, 121);
+
+  // Repro 2: future period_end (2027-09-30) with --as-of 2026-12-28 fails closed to INCOMPLETE, never PASS
+  const vFuturePeriod = copyFixtureVault(t);
+  const acmeFactsPath = path.join(vFuturePeriod, 'world/facts/acme-corp.jsonl');
+  const lines = fs
+    .readFileSync(acmeFactsPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => {
+      const rec = JSON.parse(line);
+      if (rec.metric === 'net_debt') {
+        rec.period_end = '2027-09-30';
+      }
+      return JSON.stringify(rec);
+    });
+  fs.writeFileSync(acmeFactsPath, `${lines.join('\n')}\n`, 'utf8');
+
+  const evalFuture = evaluateVaultChecks(vFuturePeriod, { asOf: '2026-12-28' });
+  assert.equal(evalFuture.ok, true);
+  const futureItem = evalFuture.results.find((r) => r.check_id === 'acme-net-debt-ratio');
+  assert.equal(futureItem.state, 'INCOMPLETE');
+  assert.equal(futureItem.reason_code, 'FUTURE_PERIOD_END_AS_OF');
+});
+
+test('B5: corrupted facts file (invalid JSONL or raw byte 0xFF) fails closed with CLI exit 1, ok:false, and leaves last-run.json untouched', (t) => {
+  // Invalid JSONL
+  const vBadJsonl = copyFixtureVault(t);
+  const lastRunBefore1 = fs.readFileSync(path.join(vBadJsonl, 'state/last-run.json'), 'utf8');
+  fs.appendFileSync(
+    path.join(vBadJsonl, 'world/facts/acme-corp.jsonl'),
+    '{not valid jsonl\n',
+    'utf8'
+  );
+  const cliBadJsonl = runCli(['check', vBadJsonl, '--as-of', '2026-12-28', '--json']);
+  assert.equal(cliBadJsonl.status, 1);
+  const parsedBadJsonl = JSON.parse(cliBadJsonl.stdout);
+  assert.equal(parsedBadJsonl.ok, false);
+  assert.equal(parsedBadJsonl.code, 'MALFORMED_JSONL');
+  assert.equal(
+    fs.readFileSync(path.join(vBadJsonl, 'state/last-run.json'), 'utf8'),
+    lastRunBefore1
+  );
+
+  // Raw invalid UTF-8 byte 0xFF
+  const vBadUtf8 = copyFixtureVault(t);
+  const lastRunBefore2 = fs.readFileSync(path.join(vBadUtf8, 'state/last-run.json'), 'utf8');
+  const existingBytes = fs.readFileSync(path.join(vBadUtf8, 'world/facts/acme-corp.jsonl'));
+  fs.writeFileSync(
+    path.join(vBadUtf8, 'world/facts/acme-corp.jsonl'),
+    Buffer.concat([existingBytes, Buffer.from([0xff, 0x0a])])
+  );
+  const cliBadUtf8 = runCli(['check', vBadUtf8, '--as-of', '2026-12-28', '--json']);
+  assert.equal(cliBadUtf8.status, 1);
+  const parsedBadUtf8 = JSON.parse(cliBadUtf8.stdout);
+  assert.equal(parsedBadUtf8.ok, false);
+  assert.equal(parsedBadUtf8.code, 'INVALID_UTF8');
+  assert.equal(
+    fs.readFileSync(path.join(vBadUtf8, 'state/last-run.json'), 'utf8'),
+    lastRunBefore2
+  );
+});
+
+test('C1: evaluateAst rejects period_end, expectedCurrency, and expectedAccountingBasis selectors on undated or missing-field facts', () => {
+  const astWithPeriod = { op: 'fact', metric: 'revenue', period_end: '2026-09-30' };
+
+  // Undated object fact must fail closed to INCOMPLETE
+  const undatedObj = evaluateAst(astWithPeriod, { facts: { revenue: { value: '10' } } });
+  assert.equal(undatedObj.ok, false);
+  assert.equal(undatedObj.state, 'INCOMPLETE');
+  assert.equal(undatedObj.code, 'MISSING_FACT');
+
+  // Undated string or Decimal fact must fail closed to INCOMPLETE
+  const undatedStr = evaluateAst(astWithPeriod, { facts: { revenue: '10' } });
+  assert.equal(undatedStr.ok, false);
+  assert.equal(undatedStr.state, 'INCOMPLETE');
+  assert.equal(undatedStr.code, 'MISSING_FACT');
+
+  const undatedDec = evaluateAst(astWithPeriod, { facts: { revenue: parseDecimal('10') } });
+  assert.equal(undatedDec.ok, false);
+  assert.equal(undatedDec.state, 'INCOMPLETE');
+  assert.equal(undatedDec.code, 'MISSING_FACT');
+
+  // Matching period_end succeeds
+  const matched = evaluateAst(astWithPeriod, {
+    facts: { revenue: { value: '10', period_end: '2026-09-30', currency: 'USD', accounting_basis: 'us-gaap' } },
+    expectedCurrency: 'USD',
+    expectedAccountingBasis: 'us-gaap',
+  });
+  assert.equal(matched.ok, true);
+  assert.equal(matched.formatted, '10');
+
+  // Missing currency or accounting_basis fails closed when expected
+  const missingCurr = evaluateAst(
+    { op: 'fact', metric: 'revenue' },
+    { facts: { revenue: { value: '10' } }, expectedCurrency: 'USD' }
+  );
+  assert.equal(missingCurr.ok, false);
+  assert.equal(missingCurr.state, 'INCOMPLETE');
+  assert.equal(missingCurr.code, 'CURRENCY_MISMATCH');
+
+  const missingBasis = evaluateAst(
+    { op: 'fact', metric: 'revenue' },
+    { facts: { revenue: { value: '10', currency: 'USD' } }, expectedAccountingBasis: 'us-gaap' }
+  );
+  assert.equal(missingBasis.ok, false);
+  assert.equal(missingBasis.state, 'INCOMPLETE');
+  assert.equal(missingBasis.code, 'ACCOUNTING_BASIS_MISMATCH');
+});
+
+test('C2: computeDaysBetweenIsoDates handles proleptic Gregorian years 0001-0100 accurately and rejects invalid dates', () => {
+  assert.equal(computeDaysBetweenIsoDates('0099-12-31', '0100-01-01'), 1);
+  assert.equal(computeDaysBetweenIsoDates('0001-01-01', '0001-01-02'), 1);
+  assert.equal(computeDaysBetweenIsoDates('0100-02-28', '0100-03-01'), 1);
+  assert.equal(computeDaysBetweenIsoDates('0400-02-28', '0400-03-01'), 2);
+  assert.equal(computeDaysBetweenIsoDates('1970-01-01', '2026-12-28'), 20815);
+  assert.throws(() => computeDaysBetweenIsoDates('2026-02-30', '2026-03-01'), RangeError);
+  assert.throws(() => computeDaysBetweenIsoDates('2026-02-29', '2026-03-01'), RangeError);
+});

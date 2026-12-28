@@ -99,6 +99,16 @@ function buildFactResolver(options) {
     }
   }
 
+  const expectedCurrency =
+    Object.hasOwn(options, 'expectedCurrency') && options.expectedCurrency !== undefined
+      ? options.expectedCurrency
+      : undefined;
+  const expectedAccountingBasis =
+    Object.hasOwn(options, 'expectedAccountingBasis') &&
+    options.expectedAccountingBasis !== undefined
+      ? options.expectedAccountingBasis
+      : undefined;
+
   return (metric, periodEnd) => {
     if (!factMap.has(metric)) {
       return incompleteEval(
@@ -108,9 +118,45 @@ function buildFactResolver(options) {
     }
     const entry = factMap.get(metric);
     if (isDecimal(entry)) {
+      if (periodEnd !== undefined) {
+        return incompleteEval(
+          'MISSING_FACT',
+          `Fact "${metric}" has no period_end matching "${periodEnd}"`
+        );
+      }
+      if (expectedCurrency !== undefined) {
+        return incompleteEval(
+          'CURRENCY_MISMATCH',
+          `Fact "${metric}" is missing required currency "${expectedCurrency}"`
+        );
+      }
+      if (expectedAccountingBasis !== undefined) {
+        return incompleteEval(
+          'ACCOUNTING_BASIS_MISMATCH',
+          `Fact "${metric}" is missing required accounting_basis "${expectedAccountingBasis}"`
+        );
+      }
       return { ok: true, decimal: entry, currency: null, fact: null };
     }
     if (typeof entry === 'string') {
+      if (periodEnd !== undefined) {
+        return incompleteEval(
+          'MISSING_FACT',
+          `Fact "${metric}" has no period_end matching "${periodEnd}"`
+        );
+      }
+      if (expectedCurrency !== undefined) {
+        return incompleteEval(
+          'CURRENCY_MISMATCH',
+          `Fact "${metric}" is missing required currency "${expectedCurrency}"`
+        );
+      }
+      if (expectedAccountingBasis !== undefined) {
+        return incompleteEval(
+          'ACCOUNTING_BASIS_MISMATCH',
+          `Fact "${metric}" is missing required accounting_basis "${expectedAccountingBasis}"`
+        );
+      }
       const parsed = tryDecimal(() => parseDecimal(entry));
       if (!parsed.ok) {
         return incompleteEval(parsed.code, parsed.message);
@@ -124,15 +170,32 @@ function buildFactResolver(options) {
       );
     }
     if (isPlainObject(entry)) {
-      if (
-        periodEnd !== undefined &&
-        Object.hasOwn(entry, 'period_end') &&
-        entry.period_end !== periodEnd
-      ) {
-        return incompleteEval(
-          'MISSING_FACT',
-          `No active fact found for metric "${metric}" matching period_end "${periodEnd}"`
-        );
+      if (periodEnd !== undefined) {
+        if (!Object.hasOwn(entry, 'period_end') || entry.period_end !== periodEnd) {
+          return incompleteEval(
+            'MISSING_FACT',
+            `Fact "${metric}" is missing or does not match required period_end "${periodEnd}"`
+          );
+        }
+      }
+      if (expectedCurrency !== undefined) {
+        if (!Object.hasOwn(entry, 'currency') || entry.currency !== expectedCurrency) {
+          return incompleteEval(
+            'CURRENCY_MISMATCH',
+            `Fact "${metric}" currency "${String(entry.currency)}" does not match expected "${expectedCurrency}"`
+          );
+        }
+      }
+      if (expectedAccountingBasis !== undefined) {
+        if (
+          !Object.hasOwn(entry, 'accounting_basis') ||
+          entry.accounting_basis !== expectedAccountingBasis
+        ) {
+          return incompleteEval(
+            'ACCOUNTING_BASIS_MISMATCH',
+            `Fact "${metric}" accounting_basis "${String(entry.accounting_basis)}" does not match expected "${expectedAccountingBasis}"`
+          );
+        }
       }
       const rawVal = Object.hasOwn(entry, 'value') ? entry.value : undefined;
       let decimal;

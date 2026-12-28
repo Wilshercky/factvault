@@ -15,6 +15,7 @@ import {
   appendJsonlConfined,
   checkWritableFileConfined,
   loadAllChecksDocuments,
+  loadEntityRecord,
   parseJsonlStrict,
   readConfinedUtf8,
   resolveConfinedPath,
@@ -136,7 +137,7 @@ export function activateCheck(dirPath, checkId, options = {}) {
   }
 
   // Load all checks/*.checks.json documents (enforces fence & duplicate check_id guard)
-  const checksRes = loadAllChecksDocuments(realRoot, { allowLeafSymlink: true });
+  const checksRes = loadAllChecksDocuments(realRoot);
   if (!checksRes.ok) {
     return failActivate(checksRes.code, checksRes.message, {
       vaultRoot: realRoot,
@@ -176,6 +177,25 @@ export function activateCheck(dirPath, checkId, options = {}) {
         vaultRoot: realRoot,
         path: `${matchedDoc.relPath}#checks[${matchedIndex}]`,
         errors: specErrs,
+      }
+    );
+  }
+
+  // Enforce entity reporting-cadence freshness SLA ceiling (120d quarterly, 210d semi-annual)
+  const entityRes = loadEntityRecord(realRoot, matchedDoc.entityId);
+  if (!entityRes.ok) {
+    return failActivate(entityRes.code, entityRes.message, {
+      vaultRoot: realRoot,
+      path: entityRes.path,
+    });
+  }
+  if (spec.freshness_sla_days > entityRes.cadenceMaxDays) {
+    return failActivate(
+      'FRESHNESS_SLA_EXCEEDS_CADENCE_CEILING',
+      `Check "${checkId}" freshness_sla_days (${spec.freshness_sla_days}) exceeds entity "${matchedDoc.entityId}" ${entityRes.entity.reporting_cadence} cadence ceiling (${entityRes.cadenceMaxDays}d)`,
+      {
+        vaultRoot: realRoot,
+        path: `${matchedDoc.relPath}#checks[${matchedIndex}]`,
       }
     );
   }

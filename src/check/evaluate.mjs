@@ -5,6 +5,7 @@ import {
 } from '../decimal/index.mjs';
 import {
   CHECK_STATES,
+  CHECK_STATUSES,
   RECORD_ID_REGEX,
   STATE_FILES,
   isPlainObject,
@@ -28,12 +29,15 @@ import {
 } from './facts.mjs';
 import {
   loadAllChecksDocuments,
+  loadEntityRecord,
   parseJsonlStrict,
   readConfinedUtf8,
   resolveConfinedPath,
   resolveVaultRoot,
   writeFileAtomicConfined,
 } from './vault-io.mjs';
+
+const CHECK_STATUS_SET = new Set(CHECK_STATUSES);
 
 function failEvaluate(code, message, extra = {}) {
   return Object.freeze({
@@ -128,7 +132,7 @@ export function evaluateVaultChecks(dirPath, options = {}) {
   const realRoot = rootRes.vaultRoot;
 
   // Verify required vault directories (never touch world/claims/)
-  for (const relSegments of [['world'], ['world', 'facts'], ['checks'], ['state']]) {
+  for (const relSegments of [['world'], ['world', 'entities'], ['world', 'facts'], ['checks'], ['state']]) {
     const dirCheck = resolveConfinedPath(realRoot, relSegments, {
       mustExist: true,
       expectType: 'dir',
@@ -195,8 +199,8 @@ export function evaluateVaultChecks(dirPath, options = {}) {
     latestApprovalByCheckId.set(record.check_id, record);
   }
 
-  // Load all checks/*.checks.json documents
-  const checksRes = loadAllChecksDocuments(realRoot, { allowLeafSymlink: true });
+  // Load all checks/*.checks.json documents (no symlinks allowed)
+  const checksRes = loadAllChecksDocuments(realRoot);
   if (!checksRes.ok) {
     return failEvaluate(checksRes.code, checksRes.message, {
       vaultRoot: realRoot,
@@ -208,18 +212,33 @@ export function evaluateVaultChecks(dirPath, options = {}) {
   for (const docEntry of checksRes.documents) {
     for (let i = 0; i < docEntry.doc.checks.length; i += 1) {
       const spec = docEntry.doc.checks[i];
+      const specPath = `${docEntry.relPath}#checks[${i}]`;
       if (!isPlainObject(spec)) {
         return failEvaluate(
           'INVALID_CHECK_SCHEMA',
-          `${docEntry.relPath}#checks[${i}]: Check spec must be a JSON object`,
-          { vaultRoot: realRoot, path: `${docEntry.relPath}#checks[${i}]` }
+          `${specPath}: Check spec must be a JSON object`,
+          { vaultRoot: realRoot, path: specPath }
         );
       }
       if (typeof spec.check_id !== 'string' || !RECORD_ID_REGEX.test(spec.check_id)) {
         return failEvaluate(
           'INVALID_CHECK_ID',
-          `${docEntry.relPath}#checks[${i}]: check_id must be a valid non-empty identifier string`,
-          { vaultRoot: realRoot, path: `${docEntry.relPath}#checks[${i}]` }
+          `${specPath}: check_id must be a valid non-empty identifier string`,
+          { vaultRoot: realRoot, path: specPath }
+        );
+      }
+      if (spec.entity_id !== docEntry.entityId) {
+        return failEvaluate(
+          'ENTITY_ID_MISMATCH',
+          `${specPath}: Check entity_id "${String(spec.entity_id)}" does not match file entity "${docEntry.entityId}"`,
+          { vaultRoot: realRoot, path: specPath }
+        );
+      }
+      if (typeof spec.status !== 'string' || !CHECK_STATUS_SET.has(spec.status)) {
+        return failEvaluate(
+          'INVALID_CHECK_STATUS',
+          `${specPath}: Check "${spec.check_id}" has invalid status "${String(spec.status)}"; expected one of: ${CHECK_STATUSES.join(', ')}`,
+          { vaultRoot: realRoot, path: specPath }
         );
       }
       if (spec.status === 'active') {
@@ -229,6 +248,15 @@ export function evaluateVaultChecks(dirPath, options = {}) {
           index: i,
           spec,
         });
+      } else {
+        const nonActiveErrs = validateCheckSpec(spec, docEntry.entityId);
+        if (nonActiveErrs.length > 0) {
+          return failEvaluate(
+            nonActiveErrs[0].code,
+            `${specPath}: ${nonActiveErrs[0].message}`,
+            { vaultRoot: realRoot, path: specPath }
+          );
+        }
       }
     }
   }
@@ -240,6 +268,7 @@ export function evaluateVaultChecks(dirPath, options = {}) {
     return idA < idB ? -1 : idA > idB ? 1 : 0;
   });
 
+  const entityMetaCache = new Map();
   const entityFactsCache = new Map();
   const results = [];
 
@@ -328,6 +357,38 @@ export function evaluateVaultChecks(dirPath, options = {}) {
       continue;
     }
 
+    let entityMeta = entityMetaCache.get(entityId);
+    if (!entityMeta) {
+      entityMeta = loadEntityRecord(realRoot, entityId);
+      entityMetaCache.set(entityId, entityMeta);
+    }
+
+    if (!entityMeta.ok) {
+      if (entityMeta.fatal) {
+        return failEvaluate(entityMeta.code, entityMeta.message, {
+          vaultRoot: realRoot,
+          path: entityMeta.path,
+        });
+      }
+      results.push(
+        makeCheckResult({
+          check_id: checkId,
+          entity_id: entityId,
+          state: 'INCOMPLETE',
+          spec_hash: specHash,
+          operator: spec.operator,
+          threshold: spec.threshold,
+          evaluated_value: null,
+          reason_code: entityMeta.code,
+          message: entityMeta.message,
+          fact_ids: [],
+        })
+      );
+      continue;
+    }
+
+    const effectiveSlaDays = Math.min(spec.freshness_sla_days, entityMeta.cadenceMaxDays);
+
     let factsBundle = entityFactsCache.get(entityId);
     if (!factsBundle) {
       factsBundle = loadEntityFacts(realRoot, entityId);
@@ -390,12 +451,27 @@ export function evaluateVaultChecks(dirPath, options = {}) {
             message: `Fact "${fact.fact_id}" (${metric}) accounting_basis "${fact.accounting_basis}" does not match expected basis "${spec.expected_accounting_basis}"`,
           };
         }
+        const periodAgeDays = computeDaysBetweenIsoDates(fact.period_end, asOfDate);
+        if (periodAgeDays < 0) {
+          return {
+            ok: false,
+            code: 'FUTURE_PERIOD_END_AS_OF',
+            message: `Fact "${fact.fact_id}" (${metric}) period_end "${fact.period_end}" is after evaluation as-of date "${asOfDate}"`,
+          };
+        }
         const ageDays = computeDaysBetweenIsoDates(fact.filed_at, asOfDate);
         if (ageDays < 0) {
           return {
             ok: false,
             code: 'FUTURE_FACT_AS_OF',
             message: `Fact "${fact.fact_id}" (${metric}) filed_at "${fact.filed_at}" is after evaluation as-of date "${asOfDate}"`,
+          };
+        }
+        if (computeDaysBetweenIsoDates(fact.period_end, fact.filed_at) < 0) {
+          return {
+            ok: false,
+            code: 'INVALID_FACT_DATES',
+            message: `Fact "${fact.fact_id}" (${metric}) filed_at "${fact.filed_at}" precedes period_end "${fact.period_end}"`,
           };
         }
         const decRes = tryDecimal(() => parseDecimal(fact.value));
@@ -470,14 +546,14 @@ export function evaluateVaultChecks(dirPath, options = {}) {
       if (ageDays > maxAgeDays) {
         maxAgeDays = ageDays;
       }
-      if (ageDays > spec.freshness_sla_days) {
+      if (ageDays > effectiveSlaDays) {
         staleFacts.push({ fact_id: factId, filed_at: fact.filed_at, age_days: ageDays });
       }
     }
 
     if (staleFacts.length > 0) {
       const detail = staleFacts
-        .map((s) => `${s.fact_id} (filed ${s.filed_at}, ${s.age_days}d > ${spec.freshness_sla_days}d)`)
+        .map((s) => `${s.fact_id} (filed ${s.filed_at}, ${s.age_days}d > ${effectiveSlaDays}d)`)
         .join('; ');
       results.push(
         makeCheckResult({
@@ -489,10 +565,10 @@ export function evaluateVaultChecks(dirPath, options = {}) {
           threshold: spec.threshold,
           evaluated_value: format(astResult.value),
           reason_code: 'FRESHNESS_SLA_EXCEEDED',
-          message: `Freshness SLA (${spec.freshness_sla_days}d) exceeded as of ${asOfDate}: ${detail}`,
+          message: `Freshness SLA (${effectiveSlaDays}d) exceeded as of ${asOfDate}: ${detail}`,
           fact_ids: usedFactIds,
           max_age_days: maxAgeDays,
-          freshness_sla_days: spec.freshness_sla_days,
+          freshness_sla_days: effectiveSlaDays,
         })
       );
       continue;
@@ -517,7 +593,7 @@ export function evaluateVaultChecks(dirPath, options = {}) {
           : `Check breach candidate for human review: ${formattedVal} failed ${spec.operator} ${spec.threshold}`,
         fact_ids: usedFactIds,
         max_age_days: maxAgeDays,
-        freshness_sla_days: spec.freshness_sla_days,
+        freshness_sla_days: effectiveSlaDays,
       })
     );
   }

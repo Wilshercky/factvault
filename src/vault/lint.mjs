@@ -9,6 +9,7 @@ import {
   STATE_FILES,
   VAULT_DIRS,
   VAULT_RULES_FILENAME,
+  getCadenceFreshnessCeiling,
   isSafeFilename,
   isValidEntityId,
   validateApprovalRecord,
@@ -904,6 +905,17 @@ export function lintVault(dirPath, options = {}) {
           continue;
         }
 
+        const resolvedRel = toPosixRelPath(realRoot, resolved);
+        const parts = relPath.split('/');
+        const inProtectedSubdir =
+          parts[0] === 'checks' ||
+          parts[0] === 'state' ||
+          (parts[0] === 'world' &&
+            (parts[1] === 'entities' || parts[1] === 'facts' || parts[1] === 'claims')) ||
+          (parts[0] === 'lens' && parts[1] === 'entities');
+        const resolvesIntoClaims =
+          resolvedRel === 'world/claims' || resolvedRel.startsWith('world/claims/');
+
         if (targetStat.isDirectory()) {
           checkStructuredFilename(relPath, true, errors);
           if (
@@ -916,56 +928,28 @@ export function lintVault(dirPath, options = {}) {
               code: 'SYMLINK_CYCLE',
               message: `Directory symlink cycle detected at ${relPath}`,
             });
+          } else if (inProtectedSubdir || resolvesIntoClaims) {
+            errors.push({
+              guard: GUARD_PATH,
+              path: relPath,
+              code: 'SYMLINK_NOT_ALLOWED',
+              message: `Symlink is not allowed at ${relPath} (resolved target: ${resolvedRel})`,
+            });
           }
         } else if (targetStat.isFile()) {
           checkStructuredFilename(relPath, false, errors);
-          const parts = relPath.split('/');
-          const isStructured =
-            (parts.length === 3 && parts[0] === 'world' && (parts[1] === 'entities' || parts[1] === 'facts' || parts[1] === 'claims')) ||
-            (parts.length === 2 && parts[0] === 'checks') ||
-            (parts.length === 3 && parts[0] === 'lens' && parts[1] === 'entities');
-          if (isStructured) {
-            let buf;
-            try {
-              buf = fs.readFileSync(resolved);
-            } catch (err) {
-              ioErrorPaths.add(relPath);
-              errors.push({
-                guard: GUARD_PATH,
-                path: relPath,
-                code: 'IO_READ_ERROR',
-                message: `Cannot read symlinked file "${relPath}" (${err?.code || 'ERR'}): ${err.message}`,
-              });
-              continue;
-            }
-            const decoded = decodeScannableUtf8(buf);
-            if (decoded.ok) {
-              textCache.set(relPath, decoded.text);
-            } else {
-              errors.push({
-                guard: GUARD_PRIVACY,
-                path: relPath,
-                code: 'UNSCANNABLE_BINARY_FILE',
-                message: `Binary or non-UTF-8 file cannot be verified cleanly (${decoded.reason}): ${relPath}`,
-              });
-              scanPrivacyContent(relPath, buf.toString('latin1'), errors);
-            }
-            if (parts[0] === 'world' && parts[1] === 'entities' && name.endsWith('.json')) {
-              const id = name.slice(0, -5);
-              if (isValidEntityId(id)) entityFiles.push({ entityId: id, relPath });
-            } else if (parts[0] === 'world' && parts[1] === 'facts' && name.endsWith('.jsonl')) {
-              const id = name.slice(0, -6);
-              if (isValidEntityId(id)) factFiles.push({ entityId: id, relPath });
-            } else if (parts[0] === 'world' && parts[1] === 'claims' && name.endsWith('.jsonl')) {
-              const id = name.slice(0, -6);
-              if (isValidEntityId(id)) claimFiles.push({ entityId: id, relPath });
-            } else if (parts[0] === 'checks' && name.endsWith('.checks.json')) {
-              const id = name.slice(0, -12);
-              if (isValidEntityId(id)) checkFiles.push({ entityId: id, relPath });
-            } else if (parts[0] === 'lens' && parts[1] === 'entities' && name.endsWith('.md')) {
-              const id = name.slice(0, -3);
-              if (isValidEntityId(id)) lensFiles.push({ entityId: id, relPath });
-            }
+          const expectedParent = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
+          const targetParent = resolvedRel.includes('/')
+            ? resolvedRel.slice(0, resolvedRel.lastIndexOf('/'))
+            : '';
+          const crossesSubdir = expectedParent !== targetParent;
+          if (inProtectedSubdir || resolvesIntoClaims || crossesSubdir) {
+            errors.push({
+              guard: GUARD_PATH,
+              path: relPath,
+              code: 'SYMLINK_NOT_ALLOWED',
+              message: `Symlink is not allowed at ${relPath} (resolved target: ${resolvedRel})`,
+            });
           }
         }
         continue;
@@ -1053,6 +1037,7 @@ export function lintVault(dirPath, options = {}) {
 
   // Guard #3: Source quarantine & schema integrity
   const knownEntities = new Set();
+  const entityRecordById = new Map();
 
   for (const { entityId, relPath } of entityFiles) {
     const raw = textCache.get(relPath);
@@ -1083,6 +1068,20 @@ export function lintVault(dirPath, options = {}) {
     }
     if (parsed && parsed.entity_id === entityId) {
       knownEntities.add(entityId);
+      entityRecordById.set(entityId, parsed);
+      const cadenceCeiling = getCadenceFreshnessCeiling(parsed.reporting_cadence);
+      if (
+        cadenceCeiling !== null &&
+        typeof parsed.freshness_sla_days === 'number' &&
+        parsed.freshness_sla_days > cadenceCeiling
+      ) {
+        errors.push({
+          guard: GUARD_QUARANTINE,
+          path: relPath,
+          code: 'FRESHNESS_SLA_EXCEEDS_CADENCE_CEILING',
+          message: `Entity "${entityId}" freshness_sla_days (${parsed.freshness_sla_days}) exceeds ${parsed.reporting_cadence} cadence ceiling (${cadenceCeiling}d)`,
+        });
+      }
     }
     stats.entities += 1;
   }
@@ -1282,6 +1281,10 @@ export function lintVault(dirPath, options = {}) {
     }
 
     if (doc && Array.isArray(doc.checks)) {
+      const entityRec = entityRecordById.get(entityId);
+      const cadenceCeiling = entityRec
+        ? getCadenceFreshnessCeiling(entityRec.reporting_cadence)
+        : null;
       for (let i = 0; i < doc.checks.length; i += 1) {
         const spec = doc.checks[i];
         stats.checks += 1;
@@ -1289,6 +1292,23 @@ export function lintVault(dirPath, options = {}) {
         const specErrs = validateCheckSpec(spec, entityId);
         for (const err of specErrs) {
           errors.push({ guard: GUARD_QUARANTINE, path: specPath, code: err.code, message: err.message });
+        }
+        if (entityRec && spec && typeof spec.freshness_sla_days === 'number') {
+          if (cadenceCeiling === null) {
+            errors.push({
+              guard: GUARD_QUARANTINE,
+              path: specPath,
+              code: 'UNSUPPORTED_REPORTING_CADENCE',
+              message: `Entity "${entityId}" has unsupported reporting_cadence "${String(entityRec.reporting_cadence)}" for freshness SLA ceiling`,
+            });
+          } else if (spec.freshness_sla_days > cadenceCeiling) {
+            errors.push({
+              guard: GUARD_QUARANTINE,
+              path: specPath,
+              code: 'FRESHNESS_SLA_EXCEEDS_CADENCE_CEILING',
+              message: `Check freshness_sla_days (${spec.freshness_sla_days}) exceeds entity "${entityId}" ${entityRec.reporting_cadence} cadence ceiling (${cadenceCeiling}d)`,
+            });
+          }
         }
         if (spec && typeof spec.check_id === 'string' && spec.check_id.length > 0) {
           if (seenCheckIdsGlobal.has(spec.check_id)) {

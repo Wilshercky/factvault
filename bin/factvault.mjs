@@ -45,16 +45,50 @@ function usageError(message) {
   return 2;
 }
 
+function optionValueError(message, jsonOutput, code = 'MISSING_OPTION_VALUE') {
+  if (jsonOutput) {
+    const payload = {
+      ok: false,
+      vaultRoot: null,
+      code,
+      path: '.',
+      message,
+    };
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    return 1;
+  }
+  process.stderr.write(`Error: ${message}\nRun "factvault --help" for usage.\n`);
+  return 1;
+}
+
+function looksLikeFlagToken(token) {
+  return (
+    typeof token === 'string' &&
+    (token.startsWith('--') || token === '-h' || token === '-v')
+  );
+}
+
 function readFlagValue(args, index, flagName) {
   const arg = args[index];
   const eqPrefix = `${flagName}=`;
   if (arg.startsWith(eqPrefix)) {
-    return { ok: true, value: arg.slice(eqPrefix.length), nextIndex: index };
+    const value = arg.slice(eqPrefix.length);
+    if (value.length === 0) {
+      return { ok: false, error: `option "${flagName}" requires a non-empty value.` };
+    }
+    return { ok: true, value, nextIndex: index };
   }
   if (index + 1 >= args.length) {
     return { ok: false, error: `option "${flagName}" requires a value.` };
   }
-  return { ok: true, value: args[index + 1], nextIndex: index + 1 };
+  const nextToken = args[index + 1];
+  if (looksLikeFlagToken(nextToken)) {
+    return {
+      ok: false,
+      error: `option "${flagName}" requires a value (got flag "${nextToken}").`,
+    };
+  }
+  return { ok: true, value: nextToken, nextIndex: index + 1 };
 }
 
 function handleInit(rest) {
@@ -171,7 +205,7 @@ function handleCheckActivate(rest) {
   let approvalRef;
   let approver;
   let approvedAt;
-  let jsonOutput = false;
+  let jsonOutput = rest.includes('--json');
 
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
@@ -185,21 +219,21 @@ function handleCheckActivate(rest) {
     }
     if (arg === '--ref' || arg.startsWith('--ref=')) {
       const parsed = readFlagValue(rest, i, '--ref');
-      if (!parsed.ok) return usageError(parsed.error);
+      if (!parsed.ok) return optionValueError(parsed.error, jsonOutput);
       approvalRef = parsed.value;
       i = parsed.nextIndex;
       continue;
     }
     if (arg === '--approver' || arg.startsWith('--approver=')) {
       const parsed = readFlagValue(rest, i, '--approver');
-      if (!parsed.ok) return usageError(parsed.error);
+      if (!parsed.ok) return optionValueError(parsed.error, jsonOutput);
       approver = parsed.value;
       i = parsed.nextIndex;
       continue;
     }
     if (arg === '--at' || arg.startsWith('--at=')) {
       const parsed = readFlagValue(rest, i, '--at');
-      if (!parsed.ok) return usageError(parsed.error);
+      if (!parsed.ok) return optionValueError(parsed.error, jsonOutput);
       approvedAt = parsed.value;
       i = parsed.nextIndex;
       continue;
@@ -217,6 +251,13 @@ function handleCheckActivate(rest) {
     return usageError(`unexpected extra argument for check activate: "${positionals[2]}"`);
   }
   if (approvalRef === undefined) {
+    if (jsonOutput) {
+      return optionValueError(
+        'check activate requires --ref <approval-ref>.',
+        true,
+        'MISSING_REQUIRED_OPTION'
+      );
+    }
     return usageError('check activate requires --ref <approval-ref>.');
   }
 
@@ -264,7 +305,7 @@ function handleCheck(rest) {
 
   let targetDir = null;
   let asOf;
-  let jsonOutput = false;
+  let jsonOutput = rest.includes('--json');
 
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
@@ -278,7 +319,7 @@ function handleCheck(rest) {
     }
     if (arg === '--as-of' || arg.startsWith('--as-of=')) {
       const parsed = readFlagValue(rest, i, '--as-of');
-      if (!parsed.ok) return usageError(parsed.error);
+      if (!parsed.ok) return optionValueError(parsed.error, jsonOutput);
       asOf = parsed.value;
       i = parsed.nextIndex;
       continue;
@@ -352,7 +393,7 @@ function handleBreach(rest) {
   let note;
   let reviewer;
   let reviewedAt;
-  let jsonOutput = false;
+  let jsonOutput = rest.includes('--json');
 
   for (let i = 1; i < rest.length; i += 1) {
     const arg = rest[i];
@@ -366,21 +407,21 @@ function handleBreach(rest) {
     }
     if (arg === '--note' || arg.startsWith('--note=')) {
       const parsed = readFlagValue(rest, i, '--note');
-      if (!parsed.ok) return usageError(parsed.error);
+      if (!parsed.ok) return optionValueError(parsed.error, jsonOutput);
       note = parsed.value;
       i = parsed.nextIndex;
       continue;
     }
     if (arg === '--reviewer' || arg.startsWith('--reviewer=')) {
       const parsed = readFlagValue(rest, i, '--reviewer');
-      if (!parsed.ok) return usageError(parsed.error);
+      if (!parsed.ok) return optionValueError(parsed.error, jsonOutput);
       reviewer = parsed.value;
       i = parsed.nextIndex;
       continue;
     }
     if (arg === '--at' || arg.startsWith('--at=')) {
       const parsed = readFlagValue(rest, i, '--at');
-      if (!parsed.ok) return usageError(parsed.error);
+      if (!parsed.ok) return optionValueError(parsed.error, jsonOutput);
       reviewedAt = parsed.value;
       i = parsed.nextIndex;
       continue;
@@ -398,6 +439,13 @@ function handleBreach(rest) {
     return usageError(`unexpected extra argument for breach ${action}: "${positionals[2]}"`);
   }
   if (note === undefined) {
+    if (jsonOutput) {
+      return optionValueError(
+        `breach ${action} requires --note <text>.`,
+        true,
+        'MISSING_REQUIRED_OPTION'
+      );
+    }
     return usageError(`breach ${action} requires --note <text>.`);
   }
 
