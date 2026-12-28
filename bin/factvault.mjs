@@ -677,6 +677,14 @@ function handleIngest(rest) {
     process.stderr.write(
       `factvault ingest: FAIL (${result.code}) at ${result.path}: ${result.message}\n`
     );
+    if (Array.isArray(result.errors) && result.errors.length > 1) {
+      for (let i = 1; i < result.errors.length; i += 1) {
+        const extraErr = result.errors[i];
+        process.stderr.write(
+          `  - [${extraErr.code}] ${extraErr.path}: ${extraErr.message}\n`
+        );
+      }
+    }
     return 1;
   }
 

@@ -1126,3 +1126,410 @@ test('README.md 60-second synthetic quickstart runs verbatim end-to-end with ing
   const fixtureLint = lintVault(FIXTURE_VAULT);
   assert.equal(fixtureLint.ok, true, JSON.stringify(fixtureLint.errors));
 });
+
+// --- Round-1 Blind Review Regression Tests (B1-B4, B6) ---
+
+function copyFixtureVault(t) {
+  const vaultDir = makeTempDir(t, 'factvault-m5-fixcopy-');
+  fs.cpSync(FIXTURE_VAULT, vaultDir, { recursive: true });
+  return vaultDir;
+}
+
+test('B1: ENOSPC mid-batch rolls back existing JSONL via truncateSync and unlinks newly created targets; surfaces ROLLBACK_FAILED', (t) => {
+  // 1a. Existing claims + facts files on a copy of fixtures/vault: ENOSPC on writeFileSync call 2 onward
+  {
+    const vaultDir = copyFixtureVault(t);
+    const workDir = makeTempDir(t, 'factvault-m5-b1-');
+    const fixtureFile = path.join(workDir, 'batch.json');
+    writeJson(fixtureFile, {
+      schema_version: 1,
+      adapter: 'normalized-json',
+      claims: [makeClaim({ claim_id: 'acme-claim-enospc-1' })],
+      facts: [makeFact({ fact_id: 'acme-fact-enospc-1', metric: 'free_cash_flow', value: '95000000.00' })],
+    });
+
+    const claimsPath = path.join(vaultDir, 'world/claims/acme-corp.jsonl');
+    const factsPath = path.join(vaultDir, 'world/facts/acme-corp.jsonl');
+    const origClaimsBuf = fs.readFileSync(claimsPath);
+    const origFactsBuf = fs.readFileSync(factsPath);
+
+    const origWriteFileSync = fs.writeFileSync;
+    let writeCalls = 0;
+    fs.writeFileSync = function patchedWriteFileSync(...args) {
+      writeCalls += 1;
+      if (writeCalls >= 2) {
+        const err = new Error('no space left on device');
+        err.code = 'ENOSPC';
+        throw err;
+      }
+      return origWriteFileSync.apply(this, args);
+    };
+
+    let res;
+    try {
+      res = ingestVault(vaultDir, { fixturePath: fixtureFile });
+    } finally {
+      fs.writeFileSync = origWriteFileSync;
+    }
+
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'IO_WRITE_ERROR');
+    assert.ok(Array.isArray(res.errors));
+    assert.equal(res.errors.some((e) => e.code === 'IO_WRITE_ERROR'), true);
+    assert.equal(res.errors.some((e) => e.code === 'ROLLBACK_FAILED'), false);
+    assert.equal(Buffer.compare(fs.readFileSync(claimsPath), origClaimsBuf), 0);
+    assert.equal(Buffer.compare(fs.readFileSync(factsPath), origFactsBuf), 0);
+    assert.equal(lintVault(vaultDir).ok, true);
+  }
+
+  // 1b. Newly created target file is unlinked cleanly under ENOSPC on second file
+  {
+    const vaultDir = createSeededEmptyFactsVault(t);
+    const workDir = makeTempDir(t, 'factvault-m5-b1-new-');
+    const fixtureFile = path.join(workDir, 'batch-new.json');
+    writeJson(fixtureFile, {
+      claims: [makeClaim({ claim_id: 'acme-claim-new-enospc' })],
+      facts: [makeFact({ fact_id: 'acme-fact-new-enospc' })],
+    });
+
+    const origWriteFileSync = fs.writeFileSync;
+    let writeCalls = 0;
+    fs.writeFileSync = function patchedWriteFileSync(...args) {
+      writeCalls += 1;
+      if (writeCalls >= 2) {
+        const err = new Error('no space left on device');
+        err.code = 'ENOSPC';
+        throw err;
+      }
+      return origWriteFileSync.apply(this, args);
+    };
+
+    let res;
+    try {
+      res = ingestVault(vaultDir, { fixturePath: fixtureFile });
+    } finally {
+      fs.writeFileSync = origWriteFileSync;
+    }
+
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'IO_WRITE_ERROR');
+    assert.equal(fs.existsSync(path.join(vaultDir, 'world/claims/acme-corp.jsonl')), false);
+    assert.equal(fs.existsSync(path.join(vaultDir, 'world/facts/acme-corp.jsonl')), false);
+    assert.equal(lintVault(vaultDir).ok, true);
+  }
+
+  // 1c. Rollback failure itself is explicitly surfaced as ROLLBACK_FAILED alongside IO_WRITE_ERROR
+  {
+    const vaultDir = copyFixtureVault(t);
+    const workDir = makeTempDir(t, 'factvault-m5-b1-rbfail-');
+    const fixtureFile = path.join(workDir, 'batch-rbfail.json');
+    writeJson(fixtureFile, {
+      claims: [makeClaim({ claim_id: 'acme-claim-rbfail-1' })],
+      facts: [makeFact({ fact_id: 'acme-fact-rbfail-1', metric: 'free_cash_flow', value: '95000000.00' })],
+    });
+
+    const origWriteFileSync = fs.writeFileSync;
+    const origTruncateSync = fs.truncateSync;
+    let writeCalls = 0;
+    fs.writeFileSync = function patchedWriteFileSync(...args) {
+      writeCalls += 1;
+      if (writeCalls >= 2) {
+        const err = new Error('no space left on device');
+        err.code = 'ENOSPC';
+        throw err;
+      }
+      return origWriteFileSync.apply(this, args);
+    };
+    fs.truncateSync = function patchedTruncateSync() {
+      const err = new Error('synthetic rollback I/O failure');
+      err.code = 'EIO';
+      throw err;
+    };
+
+    let res;
+    try {
+      res = ingestVault(vaultDir, { fixturePath: fixtureFile });
+    } finally {
+      fs.writeFileSync = origWriteFileSync;
+      fs.truncateSync = origTruncateSync;
+    }
+
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'IO_WRITE_ERROR');
+    assert.ok(Array.isArray(res.errors));
+    assert.equal(res.errors.some((e) => e.code === 'IO_WRITE_ERROR'), true);
+    assert.equal(
+      res.errors.some((e) => e.code === 'ROLLBACK_FAILED' && e.path === 'world/claims/acme-corp.jsonl'),
+      true,
+      `Expected ROLLBACK_FAILED in errors, got ${JSON.stringify(res.errors)}`
+    );
+  }
+});
+
+test('B2: leading UTF-8 BOM (EF BB BF) is preserved byte-for-byte on append, idempotent re-run, and ENOSPC rollback', (t) => {
+  const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+  const vaultDir = copyFixtureVault(t);
+  const workDir = makeTempDir(t, 'factvault-m5-b2-');
+
+  const claimsPath = path.join(vaultDir, 'world/claims/acme-corp.jsonl');
+  const factsPath = path.join(vaultDir, 'world/facts/acme-corp.jsonl');
+
+  const bomClaimsOrig = Buffer.concat([BOM, fs.readFileSync(claimsPath)]);
+  const bomFactsOrig = Buffer.concat([BOM, fs.readFileSync(factsPath)]);
+  fs.writeFileSync(claimsPath, bomClaimsOrig);
+  fs.writeFileSync(factsPath, bomFactsOrig);
+
+  // Pre-ingest lint passes on BOM-prefixed ledgers
+  assert.equal(lintVault(vaultDir).ok, true);
+
+  const fixtureFile = path.join(workDir, 'bom-batch.json');
+  writeJson(fixtureFile, {
+    claims: [makeClaim({ claim_id: 'acme-claim-bom-1' })],
+    facts: [makeFact({ fact_id: 'acme-fact-bom-1', metric: 'free_cash_flow', value: '88000000.00' })],
+  });
+
+  // 1. Transient ENOSPC rollback preserves BOM byte-for-byte
+  const origWriteFileSync = fs.writeFileSync;
+  let writeCalls = 0;
+  fs.writeFileSync = function patchedWriteFileSync(...args) {
+    writeCalls += 1;
+    if (writeCalls >= 2) {
+      const err = new Error('no space left on device');
+      err.code = 'ENOSPC';
+      throw err;
+    }
+    return origWriteFileSync.apply(this, args);
+  };
+  let failedRes;
+  try {
+    failedRes = ingestVault(vaultDir, { fixturePath: fixtureFile });
+  } finally {
+    fs.writeFileSync = origWriteFileSync;
+  }
+  assert.equal(failedRes.ok, false);
+  assert.equal(Buffer.compare(fs.readFileSync(claimsPath), bomClaimsOrig), 0);
+  assert.equal(Buffer.compare(fs.readFileSync(factsPath), bomFactsOrig), 0);
+
+  // 2. Successful append preserves exact EF BB BF prefix and original bytes
+  const okRes = ingestVault(vaultDir, { fixturePath: fixtureFile });
+  assert.equal(okRes.ok, true, okRes.message);
+  const afterClaims = fs.readFileSync(claimsPath);
+  const afterFacts = fs.readFileSync(factsPath);
+  assert.equal(Buffer.compare(afterClaims.subarray(0, 3), BOM), 0);
+  assert.equal(Buffer.compare(afterFacts.subarray(0, 3), BOM), 0);
+  assert.equal(Buffer.compare(afterClaims.subarray(0, bomClaimsOrig.length), bomClaimsOrig), 0);
+  assert.equal(Buffer.compare(afterFacts.subarray(0, bomFactsOrig.length), bomFactsOrig), 0);
+  assert.equal(lintVault(vaultDir).ok, true);
+
+  // 3. Idempotent re-run writes zero files and preserves BOM byte-for-byte
+  const rerunRes = ingestVault(vaultDir, { fixturePath: fixtureFile });
+  assert.equal(rerunRes.ok, true);
+  assert.equal(rerunRes.summary.files_written, 0);
+  assert.equal(Buffer.compare(fs.readFileSync(claimsPath), afterClaims), 0);
+  assert.equal(Buffer.compare(fs.readFileSync(factsPath), afterFacts), 0);
+  assert.equal(lintVault(vaultDir).ok, true);
+});
+
+test('B3: custom adapter non-enumerable properties, undefined values, accessors, and symbols fail closed without throwing', (t) => {
+  const vaultDir = createSeededEmptyFactsVault(t);
+  const workDir = makeTempDir(t, 'factvault-m5-b3-');
+  const dummyFixture = path.join(workDir, 'input.txt');
+  fs.writeFileSync(dummyFixture, 'synthetic\n', 'utf8');
+  const before = snapshotDirFiles(vaultDir);
+
+  // Repro 1: non-enumerable `value` property
+  const nonEnumRes = ingestVault(vaultDir, {
+    fixturePath: dummyFixture,
+    adapter: {
+      name: 'non-enum-adapter',
+      parse() {
+        const f = makeFact({ fact_id: 'acme-nonenum-1' });
+        delete f.value;
+        Object.defineProperty(f, 'value', {
+          value: '100.00',
+          enumerable: false,
+          configurable: true,
+        });
+        return { facts: [f] };
+      },
+    },
+  });
+  assert.equal(nonEnumRes.ok, false);
+  assert.equal(nonEnumRes.code, 'NON_ENUMERABLE_PROPERTY_NOT_ALLOWED');
+  assert.ok(Array.isArray(nonEnumRes.errors) && nonEnumRes.errors.length >= 1);
+
+  // Repro 2: `supersedes: undefined` must NOT throw uncaught from canonicalJson
+  const undefRes = ingestVault(vaultDir, {
+    fixturePath: dummyFixture,
+    adapter: {
+      name: 'undef-adapter',
+      parse() {
+        return { facts: [{ ...makeFact({ fact_id: 'acme-undef-1' }), supersedes: undefined }] };
+      },
+    },
+  });
+  assert.equal(undefRes.ok, false);
+  assert.equal(undefRes.code, 'UNDEFINED_VALUE_NOT_ALLOWED');
+  assert.ok(Array.isArray(undefRes.errors) && undefRes.errors.length >= 1);
+
+  // Accessor getter property
+  const getterRes = ingestVault(vaultDir, {
+    fixturePath: dummyFixture,
+    adapter: {
+      name: 'getter-adapter',
+      parse() {
+        const f = makeFact({ fact_id: 'acme-getter-1' });
+        delete f.value;
+        Object.defineProperty(f, 'value', {
+          get() {
+            return '100.00';
+          },
+          enumerable: true,
+        });
+        return { facts: [f] };
+      },
+    },
+  });
+  assert.equal(getterRes.ok, false);
+  assert.equal(getterRes.code, 'ACCESSOR_PROPERTY_NOT_ALLOWED');
+
+  // Symbol key
+  const symRes = ingestVault(vaultDir, {
+    fixturePath: dummyFixture,
+    adapter: {
+      name: 'sym-adapter',
+      parse() {
+        const f = makeFact({ fact_id: 'acme-sym-1' });
+        f[Symbol('hidden')] = 'x';
+        return { facts: [f] };
+      },
+    },
+  });
+  assert.equal(symRes.ok, false);
+  assert.equal(symRes.code, 'SYMBOL_KEY_NOT_ALLOWED');
+
+  // BigInt / function values
+  const bigintRes = ingestVault(vaultDir, {
+    fixturePath: dummyFixture,
+    adapter: () => ({ facts: [makeFact({ fact_id: 'acme-bi-1', value: 100n })] }),
+  });
+  assert.equal(bigintRes.ok, false);
+  assert.equal(bigintRes.code, 'UNSUPPORTED_VALUE_TYPE');
+
+  assert.deepEqual(snapshotDirFiles(vaultDir), before);
+  assert.equal(lintVault(vaultDir).ok, true);
+});
+
+test('B4: duplicate JSON keys (top-level, nested, and Unicode-escaped) are rejected fail-closed with zero writes', (t) => {
+  const vaultDir = createSeededEmptyFactsVault(t);
+  const workDir = makeTempDir(t, 'factvault-m5-b4-');
+  const before = snapshotDirFiles(vaultDir);
+
+  // 1. Top-level duplicate "facts" keys (exact B4 repro)
+  const dupTopFile = path.join(workDir, 'dup-top.json');
+  const f1 = JSON.stringify(makeFact({ fact_id: 'acme-dup-key-1', value: '1.00' }));
+  const f2 = JSON.stringify(makeFact({ fact_id: 'acme-dup-key-1', value: '2.00' }));
+  fs.writeFileSync(dupTopFile, `{"facts":[${f1}],"facts":[${f2}]}\n`, 'utf8');
+
+  const rTop = ingestVault(vaultDir, { fixturePath: dupTopFile });
+  assert.equal(rTop.ok, false);
+  assert.equal(rTop.code, 'DUPLICATE_JSON_KEY');
+
+  const cliTop = runCli(['ingest', vaultDir, '--fixture', dupTopFile, '--json']);
+  assert.equal(cliTop.status, 1);
+  assert.equal(JSON.parse(cliTop.stdout).code, 'DUPLICATE_JSON_KEY');
+
+  // 2. Nested duplicate key ("value" twice in one fact object)
+  const dupNestedFile = path.join(workDir, 'dup-nested.json');
+  const rawNested = f1.replace('"value":"1.00"', '"value":"1.00","value":"2.00"');
+  fs.writeFileSync(dupNestedFile, `{"facts":[${rawNested}]}\n`, 'utf8');
+
+  const rNested = ingestVault(vaultDir, { fixturePath: dupNestedFile });
+  assert.equal(rNested.ok, false);
+  assert.equal(rNested.code, 'DUPLICATE_JSON_KEY');
+
+  // 3. Unicode-escaped duplicate top-level & nested keys
+  const dupUnicodeTop = path.join(workDir, 'dup-unicode-top.json');
+  fs.writeFileSync(dupUnicodeTop, `{"facts":[${f1}],"\\u0066acts":[${f2}]}\n`, 'utf8');
+  const rUniTop = ingestVault(vaultDir, { fixturePath: dupUnicodeTop });
+  assert.equal(rUniTop.ok, false);
+  assert.equal(rUniTop.code, 'DUPLICATE_JSON_KEY');
+
+  const dupUnicodeNested = path.join(workDir, 'dup-unicode-nested.json');
+  const rawUniNested = f1.replace('"value":"1.00"', '"value":"1.00","val\\u0075e":"2.00"');
+  fs.writeFileSync(dupUnicodeNested, `{"facts":[${rawUniNested}]}\n`, 'utf8');
+  const rUniNested = ingestVault(vaultDir, { fixturePath: dupUnicodeNested });
+  assert.equal(rUniNested.ok, false);
+  assert.equal(rUniNested.code, 'DUPLICATE_JSON_KEY');
+
+  assert.deepEqual(snapshotDirFiles(vaultDir), before);
+
+  // 4. Benign string containing JSON-like duplicate keys does NOT false-positive
+  const benignFile = path.join(workDir, 'benign-string.json');
+  writeJson(benignFile, {
+    claims: [
+      makeClaim({
+        claim_id: 'acme-claim-json-str',
+        summary: 'Quoted JSON snippet {"a":1,"a":2} inside a claim string is plain text.',
+      }),
+    ],
+  });
+  const rBenign = ingestVault(vaultDir, { fixturePath: benignFile });
+  assert.equal(rBenign.ok, true, rBenign.message);
+  assert.equal(lintVault(vaultDir).ok, true);
+});
+
+test('B6: docs/architecture.svg has zero CSS fill vs presentation attribute conflicts and visible central heading', () => {
+  const svg = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'architecture.svg'), 'utf8');
+
+  const styleMatch = /<style>([\s\S]*?)<\/style>/.exec(svg);
+  assert.ok(styleMatch, 'SVG must contain an inline <style> block');
+  const styleText = styleMatch[1];
+
+  // Collect all CSS classes that declare a `fill:` rule
+  const classesWithFill = new Map();
+  const ruleRe = /\.([a-zA-Z0-9_-]+)\s*\{([^}]*)\}/g;
+  let ruleMatch;
+  while ((ruleMatch = ruleRe.exec(styleText)) !== null) {
+    const className = ruleMatch[1];
+    const body = ruleMatch[2];
+    const fillMatch = /\bfill\s*:\s*([^;]+);?/.exec(body);
+    if (fillMatch) {
+      classesWithFill.set(className, fillMatch[1].trim().toLowerCase());
+    }
+  }
+
+  // Ensure .h2-light declares white fill and is used on the dark central vault banner
+  assert.equal(classesWithFill.get('h2-light'), '#ffffff');
+  assert.match(
+    svg,
+    new RegExp('<text\\b[^>]*class="[^"]*\\bh2-light\\b[^"]*"[^>]*>2\\. Split-Mutability Vault')
+  );
+
+  // Inspect EVERY <text ...> opening tag: no element may combine a fill-setting CSS class
+  // with a conflicting presentation fill="..." attribute.
+  const textTagRe = new RegExp('<text\\b([^>]*)>', 'g');
+  const classAttrRe = new RegExp('\\bclass="([^"]*)"');
+  const fillAttrRe = new RegExp('\\bfill="([^"]*)"');
+  let textMatch;
+  let textCount = 0;
+  while ((textMatch = textTagRe.exec(svg)) !== null) {
+    textCount += 1;
+    const attrs = textMatch[1];
+    const classAttr = classAttrRe.exec(attrs);
+    const fillAttr = fillAttrRe.exec(attrs);
+    if (!classAttr || !fillAttr) continue;
+    const attrFill = fillAttr[1].trim().toLowerCase();
+    for (const cls of classAttr[1].split(/\s+/).filter(Boolean)) {
+      if (classesWithFill.has(cls)) {
+        const cssFill = classesWithFill.get(cls);
+        assert.equal(
+          cssFill,
+          attrFill,
+          `SVG <text> class ".${cls}" sets fill:${cssFill}, overriding attribute fill="${attrFill}"`
+        );
+      }
+    }
+  }
+  assert.ok(textCount > 30, 'Expected architecture.svg to contain diagram text labels');
+});

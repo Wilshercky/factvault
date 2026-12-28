@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +11,6 @@ import {
   readConfinedUtf8,
   resolveConfinedPath,
   resolveVaultRoot,
-  writeFileAtomicConfined,
 } from '../check/vault-io.mjs';
 import {
   PROVENANCE_TIERS,
@@ -22,9 +22,14 @@ import {
   validateFactRecord,
 } from '../vault/contract.mjs';
 import { scanPrivacyViolations } from '../vault/lint.mjs';
-import { resolveAdapter, scanValueSafety } from './adapters.mjs';
+import {
+  checkNoDuplicateJsonKeys,
+  resolveAdapter,
+  scanValueSafety,
+} from './adapters.mjs';
 
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+const UTF8_PRESERVE_BOM_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const URL_SCHEME_DOUBLE_SLASH_REGEX = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 const URL_FORBIDDEN_SINGLE_COLON_REGEX =
@@ -71,13 +76,110 @@ function hasPathTraversalSegments(rawPath) {
 }
 
 function failIngest(code, message, extra = {}) {
+  const errPath = extra.path ?? '.';
+  const errorsList =
+    Array.isArray(extra.errors) && extra.errors.length > 0
+      ? extra.errors.map((e) =>
+          Object.freeze({
+            code: e.code,
+            path: e.path ?? '.',
+            message: e.message,
+          })
+        )
+      : [Object.freeze({ code, path: errPath, message })];
+
   return Object.freeze({
     ok: false,
     vaultRoot: extra.vaultRoot ?? null,
     code,
-    path: extra.path ?? '.',
+    path: errPath,
     message,
+    errors: Object.freeze(errorsList),
   });
+}
+
+function readConfinedRawBuffer(realRoot, relSegments) {
+  const resolved = resolveConfinedPath(realRoot, relSegments, {
+    mustExist: true,
+    expectType: 'file',
+    allowLeafSymlink: false,
+  });
+  if (!resolved.ok) return resolved;
+
+  let rawBuffer;
+  try {
+    rawBuffer = fs.readFileSync(resolved.fullPath);
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'IO_READ_ERROR',
+      path: resolved.relPath,
+      message: `Cannot read "${resolved.relPath}" (${err?.code || 'ERR'}): ${err.message}`,
+    };
+  }
+
+  if (rawBuffer.includes(0)) {
+    return {
+      ok: false,
+      code: 'INVALID_UTF8',
+      path: resolved.relPath,
+      message: `${resolved.relPath}: File contains NUL bytes`,
+    };
+  }
+
+  let text;
+  try {
+    text = UTF8_PRESERVE_BOM_DECODER.decode(rawBuffer);
+  } catch {
+    return {
+      ok: false,
+      code: 'INVALID_UTF8',
+      path: resolved.relPath,
+      message: `${resolved.relPath}: File contains invalid UTF-8 bytes`,
+    };
+  }
+
+  return {
+    ok: true,
+    exists: true,
+    fullPath: resolved.fullPath,
+    relPath: resolved.relPath,
+    rawBuffer,
+    text,
+  };
+}
+
+function writeBufferAtomicConfined(realRoot, relSegments, buf) {
+  const target = resolveConfinedPath(realRoot, relSegments, {
+    mustExist: false,
+    expectType: 'file',
+    allowLeafSymlink: false,
+  });
+  if (!target.ok) return target;
+
+  const dir = path.dirname(target.fullPath);
+  const base = path.basename(target.fullPath);
+  const nonce = crypto.randomBytes(6).toString('hex');
+  const tmpPath = path.join(dir, `.${base}.${process.pid}.${nonce}.tmp`);
+
+  try {
+    fs.writeFileSync(tmpPath, buf, { flag: 'wx' });
+    fs.renameSync(tmpPath, target.fullPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error if tmp file was not created
+    }
+    return {
+      ok: false,
+      code: 'IO_WRITE_ERROR',
+      path: target.relPath,
+      message: `Cannot write "${target.relPath}" (${err?.code || 'ERR'}): ${err.message}`,
+    };
+  }
+
+  return { ok: true, fullPath: target.fullPath, relPath: target.relPath };
 }
 
 function checkNoSymlinkChain(baseDir, segments, displayPath) {
@@ -557,15 +659,13 @@ function loadExistingJsonlLedger(realRoot, subdirSegments, kind) {
       };
     }
 
-    const readRes = readConfinedUtf8(realRoot, relSegments, {
-      mustExist: true,
-      allowLeafSymlink: false,
-    });
+    const readRes = readConfinedRawBuffer(realRoot, relSegments);
     if (!readRes.ok) {
       return readRes;
     }
 
-    const parsed = parseJsonlStrict(relPath, readRes.text);
+    const parseText = readRes.text.startsWith('\uFEFF') ? readRes.text.slice(1) : readRes.text;
+    const parsed = parseJsonlStrict(relPath, parseText);
     if (!parsed.ok) {
       return parsed;
     }
@@ -646,7 +746,7 @@ function loadExistingJsonlLedger(realRoot, subdirSegments, kind) {
       relPath,
       relSegments,
       fullPath: readRes.fullPath,
-      existingText: readRes.text,
+      origBuffer: readRes.rawBuffer,
       existed: true,
       records,
     });
@@ -770,12 +870,85 @@ function scanRecordPrivacy(record, sourcePath) {
   return null;
 }
 
-/**
- * Deterministically ingests offline primary-source Facts into `world/facts/<entity_id>.jsonl`
- * and quarantines Disputed Claims into `world/claims/<entity_id>.jsonl` using a pluggable
- * offline adapter seam. Strictly atomic and fail-closed: zero files are written if any check fails.
- */
-export function ingestVault(vaultDir, options = {}) {
+function serializeAndVerifyRecord(record, kind, targetPath) {
+  let line;
+  try {
+    line = JSON.stringify(record);
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'SERIALIZATION_ROUNDTRIP_MISMATCH',
+      path: targetPath,
+      message: `Failed to serialize ${kind} record: ${err?.message || String(err)}`,
+    };
+  }
+
+  if (typeof line !== 'string' || line.length === 0 || /[\r\n\0]/.test(line)) {
+    return {
+      ok: false,
+      code: 'SERIALIZATION_ROUNDTRIP_MISMATCH',
+      path: targetPath,
+      message: `Serialized ${kind} JSONL line is invalid or contains forbidden line/NUL characters`,
+    };
+  }
+
+  const dupCheck = checkNoDuplicateJsonKeys(line, targetPath);
+  if (!dupCheck.ok) {
+    return {
+      ok: false,
+      code: dupCheck.code,
+      path: targetPath,
+      message: dupCheck.message,
+    };
+  }
+
+  let reparsed;
+  try {
+    reparsed = JSON.parse(line);
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'SERIALIZATION_ROUNDTRIP_MISMATCH',
+      path: targetPath,
+      message: `Serialized ${kind} JSONL line failed round-trip JSON.parse: ${err.message}`,
+    };
+  }
+
+  const safety = scanValueSafety(reparsed, targetPath);
+  if (!safety.ok) return safety;
+
+  const contractCheck =
+    kind === 'fact'
+      ? validateStrictFact(reparsed, targetPath)
+      : validateStrictClaim(reparsed, targetPath);
+  if (!contractCheck.ok) return contractCheck;
+
+  if (canonicalJson(reparsed) !== canonicalJson(record)) {
+    return {
+      ok: false,
+      code: 'SERIALIZATION_ROUNDTRIP_MISMATCH',
+      path: targetPath,
+      message: `Serialized ${kind} record did not round-trip identically to canonical input`,
+    };
+  }
+
+  return { ok: true, line };
+}
+
+function buildAppendedBuffer(origBuffer, serializedLines) {
+  const isBomOnly =
+    origBuffer.length === 3 &&
+    origBuffer[0] === 0xef &&
+    origBuffer[1] === 0xbb &&
+    origBuffer[2] === 0xbf;
+  const needsLeadingNewline =
+    origBuffer.length > 0 && !isBomOnly && origBuffer[origBuffer.length - 1] !== 0x0a;
+  const sepBuf = needsLeadingNewline ? Buffer.from('\n', 'utf8') : Buffer.alloc(0);
+  const appendedBuf = Buffer.from(`${serializedLines.join('\n')}\n`, 'utf8');
+  return Buffer.concat([origBuffer, sepBuf, appendedBuf]);
+}
+
+function ingestVaultImpl(vaultDir, options = {}) {
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
     return failIngest('INVALID_OPTIONS', 'ingestVault options must be a plain object');
   }
@@ -1087,18 +1260,24 @@ export function ingestVault(vaultDir, options = {}) {
         });
       }
     }
-    const existingText = existingEntry ? existingEntry.existingText : '';
-    const prefix =
-      existingText.length > 0 && !existingText.endsWith('\n')
-        ? `${existingText}\n`
-        : existingText;
-    const appended = `${records.map((r) => JSON.stringify(r)).join('\n')}\n`;
+    const serializedLines = [];
+    for (let i = 0; i < records.length; i += 1) {
+      const verified = serializeAndVerifyRecord(records[i], 'fact', `${relPath}#new[${i}]`);
+      if (!verified.ok) {
+        return failIngest(verified.code, verified.message, {
+          vaultRoot: realRoot,
+          path: verified.path,
+        });
+      }
+      serializedLines.push(verified.line);
+    }
+    const origBuffer = existingEntry ? existingEntry.origBuffer : Buffer.alloc(0);
     writePlan.push({
       relSegments,
       relPath,
       existed: Boolean(existingEntry),
-      previousText: existingText,
-      nextText: `${prefix}${appended}`,
+      origBuffer,
+      nextBuffer: buildAppendedBuffer(origBuffer, serializedLines),
     });
   }
 
@@ -1117,43 +1296,68 @@ export function ingestVault(vaultDir, options = {}) {
         });
       }
     }
-    const existingText = existingEntry ? existingEntry.existingText : '';
-    const prefix =
-      existingText.length > 0 && !existingText.endsWith('\n')
-        ? `${existingText}\n`
-        : existingText;
-    const appended = `${records.map((r) => JSON.stringify(r)).join('\n')}\n`;
+    const serializedLines = [];
+    for (let i = 0; i < records.length; i += 1) {
+      const verified = serializeAndVerifyRecord(records[i], 'claim', `${relPath}#new[${i}]`);
+      if (!verified.ok) {
+        return failIngest(verified.code, verified.message, {
+          vaultRoot: realRoot,
+          path: verified.path,
+        });
+      }
+      serializedLines.push(verified.line);
+    }
+    const origBuffer = existingEntry ? existingEntry.origBuffer : Buffer.alloc(0);
     writePlan.push({
       relSegments,
       relPath,
       existed: Boolean(existingEntry),
-      previousText: existingText,
-      nextText: `${prefix}${appended}`,
+      origBuffer,
+      nextBuffer: buildAppendedBuffer(origBuffer, serializedLines),
     });
   }
 
   writePlan.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
 
-  // 14. Execute atomic writes with rollback on unexpected mid-batch I/O failure.
+  // 14. Execute atomic writes with ENOSPC-safe rollback (truncateSync / unlinkSync) and
+  //     explicit ROLLBACK_FAILED reporting if any restore fails.
   const writtenEntries = [];
   for (const entry of writePlan) {
-    const writeRes = writeFileAtomicConfined(realRoot, entry.relSegments, entry.nextText);
+    const writeRes = writeBufferAtomicConfined(realRoot, entry.relSegments, entry.nextBuffer);
     if (!writeRes.ok) {
+      const allErrors = [
+        {
+          code: writeRes.code,
+          path: writeRes.path || entry.relPath,
+          message: writeRes.message,
+        },
+      ];
       for (let i = writtenEntries.length - 1; i >= 0; i -= 1) {
         const prev = writtenEntries[i];
+        const targetFullPath = path.join(realRoot, ...prev.relSegments);
         try {
-          if (prev.existed) {
-            writeFileAtomicConfined(realRoot, prev.relSegments, prev.previousText);
+          if (!prev.existed) {
+            fs.unlinkSync(targetFullPath);
           } else {
-            fs.rmSync(path.join(realRoot, ...prev.relSegments), { force: true });
+            const st = fs.lstatSync(targetFullPath);
+            if (st.isFile() && !st.isSymbolicLink() && st.size >= prev.origBuffer.length) {
+              fs.truncateSync(targetFullPath, prev.origBuffer.length);
+            } else {
+              fs.writeFileSync(targetFullPath, prev.origBuffer);
+            }
           }
-        } catch {
-          // best-effort rollback
+        } catch (rollbackErr) {
+          allErrors.push({
+            code: 'ROLLBACK_FAILED',
+            path: prev.relPath,
+            message: `Failed to roll back "${prev.relPath}" (${rollbackErr?.code || 'ERR'}): ${rollbackErr?.message || String(rollbackErr)}`,
+          });
         }
       }
       return failIngest(writeRes.code, writeRes.message, {
         vaultRoot: realRoot,
         path: writeRes.path || entry.relPath,
+        errors: allErrors,
       });
     }
     writtenEntries.push(entry);
@@ -1179,4 +1383,21 @@ export function ingestVault(vaultDir, options = {}) {
     quarantined_claim_ids: Object.freeze(quarantinedClaimIds),
     skipped_claim_ids: Object.freeze(skippedClaimIds),
   });
+}
+
+/**
+ * Deterministically ingests offline primary-source Facts into `world/facts/<entity_id>.jsonl`
+ * and quarantines Disputed Claims into `world/claims/<entity_id>.jsonl` using a pluggable
+ * offline adapter seam. Strictly atomic and fail-closed: zero files are written if any check fails.
+ */
+export function ingestVault(vaultDir, options = {}) {
+  try {
+    return ingestVaultImpl(vaultDir, options);
+  } catch (err) {
+    return failIngest(
+      'UNEXPECTED_ERROR',
+      err?.message || String(err),
+      { path: '.' }
+    );
+  }
 }
