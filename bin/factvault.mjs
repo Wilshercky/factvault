@@ -7,13 +7,13 @@ import {
   evaluateVaultChecks,
   recordBreachReview,
 } from '../src/check/index.mjs';
+import { renderLens } from '../src/lens/index.mjs';
 import { BREACH_ACTIONS, initVault, lintVault } from '../src/vault/index.mjs';
 
 const pkgPath = fileURLToPath(new URL('../package.json', import.meta.url));
 const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 
 const PLANNED_UNIMPLEMENTED_COMMANDS = new Set([
-  'render-lens',
   'ingest',
 ]);
 
@@ -25,22 +25,58 @@ Usage:
   factvault <command> [options]
 
 Commands:
-  init <dir>                                                      Bootstrap vault skeleton
-  lint <dir> [--modifying-lens] [--json]                          Run 4 fail-closed vault guards
-  check <dir> [--as-of <YYYY-MM-DD>] [--json]                     Evaluate active Decimal Checks
-  check activate <dir> <check-id> --ref <ref> [--approver <name>] [--at <iso>] [--json]
-                                                                  Approve & activate check via SHA-256
-  breach confirm|dismiss|clear <dir> <check-id> --note <text> [--reviewer <name>] [--at <iso>] [--json]
-                                                                  Record human breach review judgment
-  render-lens <dir>                                               Render checks inside fenced lens markers (planned)
-  ingest <dir> --fixture <path>                                   Ingest offline primary-source fixture (planned)
+  init <dir> [--json]
+      Bootstrap a new split-mutability vault skeleton (world/, checks/, lens/, state/, VAULT-RULES.md).
 
-Options:
+  lint <dir> [--modifying-lens] [--json]
+      Run all 4 fail-closed vault guards (path/symlink fence, privacy & secret scan,
+      source quarantine, Obsidian safe-edit & clean-git lens check).
+
+  check <dir> [--as-of <YYYY-MM-DD>] [--json]
+      Evaluate all active Decimal Checks (0-LLM, deterministic, fail-closed)
+      and write state/last-run.json.
+
+  check activate <dir> <check-id> --ref <approval-ref> [--approver <name>] [--at <iso>] [--json]
+      Compute canonical SHA-256 spec_hash, append to state/approvals.jsonl,
+      and activate the check.
+
+  render-lens <dir> [--json]
+      Render deterministic check tables strictly between <!-- cli:checks:start --> and
+      <!-- cli:checks:end --> in lens/entities/<id>.md, preserving ## Operator Notes
+      byte-for-byte.
+
+  breach confirm|dismiss|clear <dir> <check-id> --note <text> [--reviewer <name>] [--at <iso>] [--json]
+      Append a human breach review judgment to state/breach-reviews.jsonl
+      (a BREACH raises a human review candidate only; never auto-marks a thesis broken).
+
+  ingest <dir> --fixture <path>
+      Ingest offline primary-source fixture records (planned for M5).
+
+Global Options:
   -h, --help      Show this help message
   -v, --version   Show version
+  --json          Emit structured JSON output to stdout
+
+Exit Codes:
+  0  Success (lint passed, checks evaluated with zero integrity failures, or lens rendered)
+  1  Operational, validation, or integrity failure (lint error, TAMPER_OR_UNAPPROVED,
+     missing required option or option value such as --ref/--note/--as-of, fail-closed
+     preflight/I/O error, or unimplemented command)
+  2  CLI usage error (missing/extra positional arguments or unknown command/option)
 `;
 
-function usageError(message) {
+function usageError(message, jsonOutput = false) {
+  if (jsonOutput) {
+    const payload = {
+      ok: false,
+      vaultRoot: null,
+      code: 'USAGE_ERROR',
+      path: '.',
+      message,
+    };
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    return 2;
+  }
   process.stderr.write(`Error: ${message}\nRun "factvault --help" for usage.\n`);
   return 2;
 }
@@ -93,33 +129,49 @@ function readFlagValue(args, index, flagName) {
 
 function handleInit(rest) {
   let targetDir = null;
+  let jsonOutput = rest.includes('--json');
+
   for (const arg of rest) {
     if (arg === '--help' || arg === '-h') {
       process.stdout.write(USAGE);
       return 0;
     }
+    if (arg === '--json') {
+      jsonOutput = true;
+      continue;
+    }
     if (arg.startsWith('-')) {
-      return usageError(`unknown option for init: "${arg}"`);
+      return usageError(`unknown option for init: "${arg}"`, jsonOutput);
     }
     if (targetDir !== null) {
-      return usageError(`unexpected extra argument for init: "${arg}"`);
+      return usageError(`unexpected extra argument for init: "${arg}"`, jsonOutput);
     }
     targetDir = arg;
   }
 
   if (targetDir === null) {
-    return usageError('init requires a target <dir> argument.');
+    return usageError('init requires a target <dir> argument.', jsonOutput);
   }
 
   let result;
   try {
     result = initVault(targetDir);
   } catch (err) {
-    process.stderr.write(
-      `factvault init: FAIL (UNEXPECTED_ERROR): ${err?.message || String(err)}\n`
-    );
-    return 1;
+    result = {
+      ok: false,
+      vaultRoot: null,
+      code: 'UNEXPECTED_ERROR',
+      error: err?.message || String(err),
+      created: [],
+      existing: [],
+    };
   }
+
+  if (jsonOutput) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+
   if (!result.ok) {
     process.stderr.write(`factvault init: FAIL (${result.code}): ${result.error}\n`);
     return 1;
@@ -134,7 +186,7 @@ function handleInit(rest) {
 function handleLint(rest) {
   let targetDir = null;
   let modifyingLens = false;
-  let jsonOutput = false;
+  let jsonOutput = rest.includes('--json');
 
   for (const arg of rest) {
     if (arg === '--help' || arg === '-h') {
@@ -150,16 +202,16 @@ function handleLint(rest) {
       continue;
     }
     if (arg.startsWith('-')) {
-      return usageError(`unknown option for lint: "${arg}"`);
+      return usageError(`unknown option for lint: "${arg}"`, jsonOutput);
     }
     if (targetDir !== null) {
-      return usageError(`unexpected extra argument for lint: "${arg}"`);
+      return usageError(`unexpected extra argument for lint: "${arg}"`, jsonOutput);
     }
     targetDir = arg;
   }
 
   if (targetDir === null) {
-    return usageError('lint requires a target <dir> argument.');
+    return usageError('lint requires a target <dir> argument.', jsonOutput);
   }
 
   let result;
@@ -239,26 +291,26 @@ function handleCheckActivate(rest) {
       continue;
     }
     if (arg.startsWith('-')) {
-      return usageError(`unknown option for check activate: "${arg}"`);
+      return usageError(`unknown option for check activate: "${arg}"`, jsonOutput);
     }
     positionals.push(arg);
   }
 
   if (positionals.length < 2) {
-    return usageError('check activate requires <dir> and <check-id> arguments.');
+    return usageError('check activate requires <dir> and <check-id> arguments.', jsonOutput);
   }
   if (positionals.length > 2) {
-    return usageError(`unexpected extra argument for check activate: "${positionals[2]}"`);
+    return usageError(
+      `unexpected extra argument for check activate: "${positionals[2]}"`,
+      jsonOutput
+    );
   }
   if (approvalRef === undefined) {
-    if (jsonOutput) {
-      return optionValueError(
-        'check activate requires --ref <approval-ref>.',
-        true,
-        'MISSING_REQUIRED_OPTION'
-      );
-    }
-    return usageError('check activate requires --ref <approval-ref>.');
+    return optionValueError(
+      'check activate requires --ref <approval-ref>.',
+      jsonOutput,
+      'MISSING_REQUIRED_OPTION'
+    );
   }
 
   const [targetDir, checkId] = positionals;
@@ -325,16 +377,16 @@ function handleCheck(rest) {
       continue;
     }
     if (arg.startsWith('-')) {
-      return usageError(`unknown option for check: "${arg}"`);
+      return usageError(`unknown option for check: "${arg}"`, jsonOutput);
     }
     if (targetDir !== null) {
-      return usageError(`unexpected extra argument for check: "${arg}"`);
+      return usageError(`unexpected extra argument for check: "${arg}"`, jsonOutput);
     }
     targetDir = arg;
   }
 
   if (targetDir === null) {
-    return usageError('check requires a target <dir> argument.');
+    return usageError('check requires a target <dir> argument.', jsonOutput);
   }
 
   const opts = {};
@@ -374,9 +426,73 @@ function handleCheck(rest) {
   return s.TAMPER_OR_UNAPPROVED > 0 ? 1 : 0;
 }
 
+function handleRenderLens(rest) {
+  let targetDir = null;
+  let jsonOutput = rest.includes('--json');
+
+  for (const arg of rest) {
+    if (arg === '--help' || arg === '-h') {
+      process.stdout.write(USAGE);
+      return 0;
+    }
+    if (arg === '--json') {
+      jsonOutput = true;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      return usageError(`unknown option for render-lens: "${arg}"`, jsonOutput);
+    }
+    if (targetDir !== null) {
+      return usageError(`unexpected extra argument for render-lens: "${arg}"`, jsonOutput);
+    }
+    targetDir = arg;
+  }
+
+  if (targetDir === null) {
+    return usageError('render-lens requires a target <dir> argument.', jsonOutput);
+  }
+
+  let result;
+  try {
+    result = renderLens(targetDir);
+  } catch (err) {
+    result = {
+      ok: false,
+      vaultRoot: null,
+      code: 'UNEXPECTED_ERROR',
+      path: '.',
+      message: err?.message || String(err),
+    };
+  }
+
+  if (jsonOutput) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+
+  if (!result.ok) {
+    process.stderr.write(
+      `factvault render-lens: FAIL (${result.code}) at ${result.path}: ${result.message}\n`
+    );
+    return 1;
+  }
+
+  process.stdout.write(
+    `factvault render-lens: OK (${result.vaultRoot}) — scanned=${result.files_scanned}, updated=${result.files_updated}, unchanged=${result.files_unchanged}\n`
+  );
+  for (const entity of result.entities) {
+    const statusLabel = entity.updated ? 'updated' : 'unchanged';
+    process.stdout.write(
+      `  - [${statusLabel}] ${entity.path} (${entity.checks_rendered} check(s))\n`
+    );
+  }
+  return 0;
+}
+
 function handleBreach(rest) {
+  const jsonOutputGlobal = rest.includes('--json');
   if (rest.length === 0) {
-    return usageError('breach requires an action (confirm|dismiss|clear).');
+    return usageError('breach requires an action (confirm|dismiss|clear).', false);
   }
   const action = rest[0];
   if (action === '--help' || action === '-h') {
@@ -385,7 +501,8 @@ function handleBreach(rest) {
   }
   if (!BREACH_ACTION_SET.has(action)) {
     return usageError(
-      `unknown breach action "${action}"; expected one of: ${BREACH_ACTIONS.join(', ')}.`
+      `unknown breach action "${action}"; expected one of: ${BREACH_ACTIONS.join(', ')}.`,
+      jsonOutputGlobal
     );
   }
 
@@ -393,7 +510,7 @@ function handleBreach(rest) {
   let note;
   let reviewer;
   let reviewedAt;
-  let jsonOutput = rest.includes('--json');
+  let jsonOutput = jsonOutputGlobal;
 
   for (let i = 1; i < rest.length; i += 1) {
     const arg = rest[i];
@@ -427,26 +544,26 @@ function handleBreach(rest) {
       continue;
     }
     if (arg.startsWith('-')) {
-      return usageError(`unknown option for breach ${action}: "${arg}"`);
+      return usageError(`unknown option for breach ${action}: "${arg}"`, jsonOutput);
     }
     positionals.push(arg);
   }
 
   if (positionals.length < 2) {
-    return usageError(`breach ${action} requires <dir> and <check-id> arguments.`);
+    return usageError(`breach ${action} requires <dir> and <check-id> arguments.`, jsonOutput);
   }
   if (positionals.length > 2) {
-    return usageError(`unexpected extra argument for breach ${action}: "${positionals[2]}"`);
+    return usageError(
+      `unexpected extra argument for breach ${action}: "${positionals[2]}"`,
+      jsonOutput
+    );
   }
   if (note === undefined) {
-    if (jsonOutput) {
-      return optionValueError(
-        `breach ${action} requires --note <text>.`,
-        true,
-        'MISSING_REQUIRED_OPTION'
-      );
-    }
-    return usageError(`breach ${action} requires --note <text>.`);
+    return optionValueError(
+      `breach ${action} requires --note <text>.`,
+      jsonOutput,
+      'MISSING_REQUIRED_OPTION'
+    );
   }
 
   const [targetDir, checkId] = positionals;
@@ -491,6 +608,7 @@ function main(argv) {
   }
 
   const first = argv[0];
+  const wantsJson = argv.includes('--json');
 
   if (first === '--help' || first === '-h') {
     process.stdout.write(USAGE);
@@ -514,18 +632,37 @@ function main(argv) {
     return handleCheck(argv.slice(1));
   }
 
+  if (first === 'render-lens') {
+    return handleRenderLens(argv.slice(1));
+  }
+
   if (first === 'breach') {
     return handleBreach(argv.slice(1));
   }
 
   if (PLANNED_UNIMPLEMENTED_COMMANDS.has(first)) {
-    process.stderr.write(
-      `Error: command "${first}" is part of the planned CLI contract and not yet implemented.\nRun "factvault --help" for usage.\n`
-    );
+    const message = `command "${first}" is planned for M5 and not yet implemented.`;
+    if (wantsJson) {
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            ok: false,
+            vaultRoot: null,
+            code: 'COMMAND_NOT_IMPLEMENTED',
+            path: '.',
+            message,
+          },
+          null,
+          2
+        )}\n`
+      );
+      return 1;
+    }
+    process.stderr.write(`Error: ${message}\nRun "factvault --help" for usage.\n`);
     return 1;
   }
 
-  return usageError(`unknown command or flag "${first}".`);
+  return usageError(`unknown command or flag "${first}".`, wantsJson);
 }
 
 process.exitCode = main(process.argv.slice(2));

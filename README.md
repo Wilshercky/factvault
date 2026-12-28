@@ -46,10 +46,10 @@ Application code stays separate from the research vault. Inside a vault director
 ## CLI Contract
 
 ```text
-factvault init <dir>
+factvault init <dir> [--json]
   Bootstrap a new vault skeleton (world/, checks/, lens/, state/, VAULT-RULES.md).
 
-factvault lint <dir>
+factvault lint <dir> [--modifying-lens] [--json]
   Fail closed on 4 vault guards:
     1. Path/symlink fence (no traversal or symlinks escaping the vault root).
     2. Privacy & secret scanner (reject keys, tokens, credentials, local DB paths,
@@ -60,41 +60,67 @@ factvault lint <dir>
     4. Obsidian safe-edit (## Operator Notes preserved, balanced cli:checks markers,
        clean git state when modifying lens files).
 
-factvault check <dir>
+factvault check <dir> [--as-of <YYYY-MM-DD>] [--json]
   Evaluate all active Decimal Checks (0-LLM, deterministic, fail-closed) and write state/last-run.json.
 
-factvault check activate <dir> <check-id> --ref <approval-ref>
+factvault check activate <dir> <check-id> --ref <approval-ref> [--approver <name>] [--at <iso>] [--json]
   Compute canonical SHA-256 spec_hash, append to state/approvals.jsonl, and activate the check.
 
-factvault render-lens <dir>
-  Render evaluation tables strictly inside <!-- cli:checks:start --> / <!-- cli:checks:end -->,
-  preserving human-authored ## Operator Notes.
+factvault render-lens <dir> [--json]
+  Render deterministic evaluation tables strictly inside <!-- cli:checks:start --> / <!-- cli:checks:end -->,
+  preserving human-authored ## Operator Notes, frontmatter, [[wikilinks]], and line endings byte-for-byte.
 
-factvault breach confirm|dismiss|clear <dir> <check-id> --note <text>
-  Append a human review judgment to state/breach-reviews.jsonl.
+factvault breach confirm|dismiss|clear <dir> <check-id> --note <text> [--reviewer <name>] [--at <iso>] [--json]
+  Append a human review judgment to state/breach-reviews.jsonl (a BREACH raises a human review candidate
+  only and never automatically marks a thesis broken).
 
 factvault ingest <dir> --fixture <path>
-  Offline pluggable adapter seam for ingesting normalized primary_xbrl / primary_ir_extracted JSON records.
+  Offline pluggable adapter seam for ingesting normalized primary_xbrl / primary_ir_extracted JSON records
+  (planned for M5).
 ```
 
-## Synthetic Fixture Examples
+## 60-Second Synthetic Quickstart
 
-All examples and automated tests use 100% synthetic issuers — never real issuers, tickers, or portfolio data:
+Requires **Node.js `>=22.0.0`** with zero dependencies and zero network access. All examples use 100% synthetic issuers — never real issuers, tickers, or portfolio data:
 
 - **`acme-corp` (`ACME Corp`):** Fictional US issuer reporting under `us-gaap` in `USD` on a quarterly cadence (`120d` freshness SLA). Exercises clean `PASS` checks, restatements via `supersedes`, stale filing detection (`STALE`), accounting-basis mismatch (`us-gaap` vs `non-gaap` -> `INCOMPLETE`), and quarantined commentary in `world/claims/acme-corp.jsonl`.
 - **`nordic-ind` (`Nordic Industrial SA`):** Fictional EU issuer reporting under `ifrs` in `EUR` on a semi-annual cadence (`210d` freshness SLA). Exercises `primary_ir_extracted` verbatim source locators, currency mismatch (`EUR` vs `USD` -> `INCOMPLETE`), and a `BREACH` -> human review (`confirm | dismiss | clear`) workflow.
 
-Example workflow with the planned CLI (target state across `M2`–`M4`):
+Copy-paste the commands below from the repository root to run the full end-to-end workflow in an isolated temporary directory (note: the offline `ingest` adapter lands in `M5`, so this quickstart seeds the synthetic `acme-corp` and `nordic-ind` fixtures directly):
 
 ```sh
-factvault init ./demo-vault
-factvault ingest ./demo-vault --fixture ./fixtures/acme-corp.json
-factvault ingest ./demo-vault --fixture ./fixtures/nordic-ind.json
-factvault lint ./demo-vault
-factvault check activate ./demo-vault acme-net-debt-ratio --ref "review-2026-q4"
-factvault check ./demo-vault
-factvault render-lens ./demo-vault
-factvault breach confirm ./demo-vault nordic-ebit-margin --note "Reviewed H2 filing; margin compression confirmed"
+VAULT_DIR="$(mktemp -d)"
+
+# 1. Bootstrap a fresh split-mutability vault skeleton
+node bin/factvault.mjs init "$VAULT_DIR"
+
+# 2. Copy synthetic acme-corp & nordic-ind fixtures (offline `ingest` lands in M5)
+cp -R fixtures/vault/world fixtures/vault/checks fixtures/vault/lens "$VAULT_DIR/"
+cp fixtures/vault/state/approvals.jsonl fixtures/vault/state/breach-reviews.jsonl "$VAULT_DIR/state/"
+
+# 3. Verify all 4 fail-closed vault guards
+node bin/factvault.mjs lint "$VAULT_DIR"
+
+# 4. Approve & activate a proposed check via canonical SHA-256 spec_hash
+node bin/factvault.mjs check activate "$VAULT_DIR" acme-stale-ocf-check --ref "review-2026-q4"
+
+# 5. Evaluate active Decimal Checks deterministically (0-LLM, exact BigInt decimals)
+node bin/factvault.mjs check "$VAULT_DIR" --as-of 2026-12-28
+
+# 6. Render check tables strictly inside fenced lens markers (preserving ## Operator Notes)
+node bin/factvault.mjs render-lens "$VAULT_DIR"
+
+# 7. Record human breach review judgments (confirm | dismiss | clear)
+node bin/factvault.mjs breach confirm "$VAULT_DIR" nordic-ebit-margin --note "Reviewed H1 interim report; margin compression confirmed"
+node bin/factvault.mjs breach dismiss "$VAULT_DIR" nordic-ebit-margin --note "Temporary input-cost spike; monitoring H2 recovery"
+node bin/factvault.mjs breach clear "$VAULT_DIR" nordic-ebit-margin --note "Review cycle closed pending next filing"
+
+# 8. Re-render lens tables with latest breach review status and re-verify lint (exit 0)
+node bin/factvault.mjs render-lens "$VAULT_DIR"
+node bin/factvault.mjs lint "$VAULT_DIR"
+
+# 9. Clean up temporary vault
+rm -rf "$VAULT_DIR"
 ```
 
 ## Vertical Build Ladder (`M0`–`M5`)
