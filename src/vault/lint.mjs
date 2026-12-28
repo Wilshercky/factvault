@@ -384,6 +384,13 @@ function scanPrivacyContent(relPath, text, errors) {
   }
 }
 
+export function scanPrivacyViolations(text, relPath = '<input>') {
+  if (typeof text !== 'string') return Object.freeze([]);
+  const errors = [];
+  scanPrivacyContent(relPath, text, errors);
+  return Object.freeze(errors.map((e) => Object.freeze(e)));
+}
+
 function parseJsonlLines(relPath, content, errors) {
   const records = [];
   const rawLines = content.split('\n');

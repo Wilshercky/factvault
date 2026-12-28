@@ -2,17 +2,22 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { initVault, lintVault } from '../src/vault/index.mjs';
+import {
+  activateCheck,
+  evaluateVaultChecks,
+  recordBreachReview,
+} from '../src/check/index.mjs';
+import { BREACH_ACTIONS, initVault, lintVault } from '../src/vault/index.mjs';
 
 const pkgPath = fileURLToPath(new URL('../package.json', import.meta.url));
 const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 
 const PLANNED_UNIMPLEMENTED_COMMANDS = new Set([
-  'check',
   'render-lens',
-  'breach',
   'ingest',
 ]);
+
+const BREACH_ACTION_SET = new Set(BREACH_ACTIONS);
 
 const USAGE = `factvault v${pkg.version} — Exact-decimal research vault & deterministic thesis checker
 
@@ -20,13 +25,15 @@ Usage:
   factvault <command> [options]
 
 Commands:
-  init <dir>                                         Bootstrap vault skeleton
-  lint <dir> [--modifying-lens] [--json]             Run 4 fail-closed vault guards
-  check <dir>                                        Evaluate active Decimal Checks (planned)
-  check activate <dir> <check-id> --ref <ref>        Approve & activate check via SHA-256 (planned)
-  render-lens <dir>                                  Render checks inside fenced lens markers (planned)
-  breach confirm|dismiss|clear <dir> <id> --note <t> Record human breach review judgment (planned)
-  ingest <dir> --fixture <path>                      Ingest offline primary-source fixture (planned)
+  init <dir>                                                      Bootstrap vault skeleton
+  lint <dir> [--modifying-lens] [--json]                          Run 4 fail-closed vault guards
+  check <dir> [--as-of <YYYY-MM-DD>] [--json]                     Evaluate active Decimal Checks
+  check activate <dir> <check-id> --ref <ref> [--approver <name>] [--at <iso>] [--json]
+                                                                  Approve & activate check via SHA-256
+  breach confirm|dismiss|clear <dir> <check-id> --note <text> [--reviewer <name>] [--at <iso>] [--json]
+                                                                  Record human breach review judgment
+  render-lens <dir>                                               Render checks inside fenced lens markers (planned)
+  ingest <dir> --fixture <path>                                   Ingest offline primary-source fixture (planned)
 
 Options:
   -h, --help      Show this help message
@@ -36,6 +43,18 @@ Options:
 function usageError(message) {
   process.stderr.write(`Error: ${message}\nRun "factvault --help" for usage.\n`);
   return 2;
+}
+
+function readFlagValue(args, index, flagName) {
+  const arg = args[index];
+  const eqPrefix = `${flagName}=`;
+  if (arg.startsWith(eqPrefix)) {
+    return { ok: true, value: arg.slice(eqPrefix.length), nextIndex: index };
+  }
+  if (index + 1 >= args.length) {
+    return { ok: false, error: `option "${flagName}" requires a value.` };
+  }
+  return { ok: true, value: args[index + 1], nextIndex: index + 1 };
 }
 
 function handleInit(rest) {
@@ -147,6 +166,277 @@ function handleLint(rest) {
   return 0;
 }
 
+function handleCheckActivate(rest) {
+  const positionals = [];
+  let approvalRef;
+  let approver;
+  let approvedAt;
+  let jsonOutput = false;
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === '--help' || arg === '-h') {
+      process.stdout.write(USAGE);
+      return 0;
+    }
+    if (arg === '--json') {
+      jsonOutput = true;
+      continue;
+    }
+    if (arg === '--ref' || arg.startsWith('--ref=')) {
+      const parsed = readFlagValue(rest, i, '--ref');
+      if (!parsed.ok) return usageError(parsed.error);
+      approvalRef = parsed.value;
+      i = parsed.nextIndex;
+      continue;
+    }
+    if (arg === '--approver' || arg.startsWith('--approver=')) {
+      const parsed = readFlagValue(rest, i, '--approver');
+      if (!parsed.ok) return usageError(parsed.error);
+      approver = parsed.value;
+      i = parsed.nextIndex;
+      continue;
+    }
+    if (arg === '--at' || arg.startsWith('--at=')) {
+      const parsed = readFlagValue(rest, i, '--at');
+      if (!parsed.ok) return usageError(parsed.error);
+      approvedAt = parsed.value;
+      i = parsed.nextIndex;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      return usageError(`unknown option for check activate: "${arg}"`);
+    }
+    positionals.push(arg);
+  }
+
+  if (positionals.length < 2) {
+    return usageError('check activate requires <dir> and <check-id> arguments.');
+  }
+  if (positionals.length > 2) {
+    return usageError(`unexpected extra argument for check activate: "${positionals[2]}"`);
+  }
+  if (approvalRef === undefined) {
+    return usageError('check activate requires --ref <approval-ref>.');
+  }
+
+  const [targetDir, checkId] = positionals;
+  const opts = { approvalRef };
+  if (approver !== undefined) opts.approver = approver;
+  if (approvedAt !== undefined) opts.approvedAt = approvedAt;
+
+  let result;
+  try {
+    result = activateCheck(targetDir, checkId, opts);
+  } catch (err) {
+    result = {
+      ok: false,
+      vaultRoot: null,
+      code: 'UNEXPECTED_ERROR',
+      path: '.',
+      message: err?.message || String(err),
+    };
+  }
+
+  if (jsonOutput) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+
+  if (!result.ok) {
+    process.stderr.write(
+      `factvault check activate: FAIL (${result.code}): ${result.message}\n`
+    );
+    return 1;
+  }
+
+  const verb = result.reapproved ? 're-approved' : `${result.previous_status} -> active`;
+  process.stdout.write(
+    `factvault check activate: OK (${result.check_id}, ${verb}) spec_hash=${result.spec_hash}\n`
+  );
+  return 0;
+}
+
+function handleCheck(rest) {
+  if (rest.length > 0 && rest[0] === 'activate') {
+    return handleCheckActivate(rest.slice(1));
+  }
+
+  let targetDir = null;
+  let asOf;
+  let jsonOutput = false;
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === '--help' || arg === '-h') {
+      process.stdout.write(USAGE);
+      return 0;
+    }
+    if (arg === '--json') {
+      jsonOutput = true;
+      continue;
+    }
+    if (arg === '--as-of' || arg.startsWith('--as-of=')) {
+      const parsed = readFlagValue(rest, i, '--as-of');
+      if (!parsed.ok) return usageError(parsed.error);
+      asOf = parsed.value;
+      i = parsed.nextIndex;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      return usageError(`unknown option for check: "${arg}"`);
+    }
+    if (targetDir !== null) {
+      return usageError(`unexpected extra argument for check: "${arg}"`);
+    }
+    targetDir = arg;
+  }
+
+  if (targetDir === null) {
+    return usageError('check requires a target <dir> argument.');
+  }
+
+  const opts = {};
+  if (asOf !== undefined) opts.asOf = asOf;
+
+  let result;
+  try {
+    result = evaluateVaultChecks(targetDir, opts);
+  } catch (err) {
+    result = {
+      ok: false,
+      vaultRoot: null,
+      code: 'UNEXPECTED_ERROR',
+      path: '.',
+      message: err?.message || String(err),
+    };
+  }
+
+  if (jsonOutput) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    if (!result.ok) return 1;
+    return result.summary.TAMPER_OR_UNAPPROVED > 0 ? 1 : 0;
+  }
+
+  if (!result.ok) {
+    process.stderr.write(`factvault check: FAIL (${result.code}): ${result.message}\n`);
+    return 1;
+  }
+
+  const s = result.summary;
+  process.stdout.write(
+    `factvault check: DONE (${result.vaultRoot}, as-of=${result.as_of}) — active=${s.total_active}, PASS=${s.PASS}, BREACH=${s.BREACH}, STALE=${s.STALE}, INCOMPLETE=${s.INCOMPLETE}, TAMPER_OR_UNAPPROVED=${s.TAMPER_OR_UNAPPROVED}\n`
+  );
+  for (const r of result.results) {
+    process.stdout.write(`  - [${r.state}] ${r.entity_id}/${r.check_id}: ${r.message}\n`);
+  }
+  return s.TAMPER_OR_UNAPPROVED > 0 ? 1 : 0;
+}
+
+function handleBreach(rest) {
+  if (rest.length === 0) {
+    return usageError('breach requires an action (confirm|dismiss|clear).');
+  }
+  const action = rest[0];
+  if (action === '--help' || action === '-h') {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  if (!BREACH_ACTION_SET.has(action)) {
+    return usageError(
+      `unknown breach action "${action}"; expected one of: ${BREACH_ACTIONS.join(', ')}.`
+    );
+  }
+
+  const positionals = [];
+  let note;
+  let reviewer;
+  let reviewedAt;
+  let jsonOutput = false;
+
+  for (let i = 1; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === '--help' || arg === '-h') {
+      process.stdout.write(USAGE);
+      return 0;
+    }
+    if (arg === '--json') {
+      jsonOutput = true;
+      continue;
+    }
+    if (arg === '--note' || arg.startsWith('--note=')) {
+      const parsed = readFlagValue(rest, i, '--note');
+      if (!parsed.ok) return usageError(parsed.error);
+      note = parsed.value;
+      i = parsed.nextIndex;
+      continue;
+    }
+    if (arg === '--reviewer' || arg.startsWith('--reviewer=')) {
+      const parsed = readFlagValue(rest, i, '--reviewer');
+      if (!parsed.ok) return usageError(parsed.error);
+      reviewer = parsed.value;
+      i = parsed.nextIndex;
+      continue;
+    }
+    if (arg === '--at' || arg.startsWith('--at=')) {
+      const parsed = readFlagValue(rest, i, '--at');
+      if (!parsed.ok) return usageError(parsed.error);
+      reviewedAt = parsed.value;
+      i = parsed.nextIndex;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      return usageError(`unknown option for breach ${action}: "${arg}"`);
+    }
+    positionals.push(arg);
+  }
+
+  if (positionals.length < 2) {
+    return usageError(`breach ${action} requires <dir> and <check-id> arguments.`);
+  }
+  if (positionals.length > 2) {
+    return usageError(`unexpected extra argument for breach ${action}: "${positionals[2]}"`);
+  }
+  if (note === undefined) {
+    return usageError(`breach ${action} requires --note <text>.`);
+  }
+
+  const [targetDir, checkId] = positionals;
+  const opts = { note };
+  if (reviewer !== undefined) opts.reviewer = reviewer;
+  if (reviewedAt !== undefined) opts.reviewedAt = reviewedAt;
+
+  let result;
+  try {
+    result = recordBreachReview(targetDir, action, checkId, opts);
+  } catch (err) {
+    result = {
+      ok: false,
+      vaultRoot: null,
+      code: 'UNEXPECTED_ERROR',
+      path: '.',
+      message: err?.message || String(err),
+    };
+  }
+
+  if (jsonOutput) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+
+  if (!result.ok) {
+    process.stderr.write(
+      `factvault breach ${action}: FAIL (${result.code}): ${result.message}\n`
+    );
+    return 1;
+  }
+
+  process.stdout.write(
+    `factvault breach ${action}: OK (${result.review.check_id}) recorded at ${result.review.reviewed_at}\n`
+  );
+  return 0;
+}
+
 function main(argv) {
   if (argv.length === 0) {
     return usageError('missing command.');
@@ -170,6 +460,14 @@ function main(argv) {
 
   if (first === 'lint') {
     return handleLint(argv.slice(1));
+  }
+
+  if (first === 'check') {
+    return handleCheck(argv.slice(1));
+  }
+
+  if (first === 'breach') {
+    return handleBreach(argv.slice(1));
   }
 
   if (PLANNED_UNIMPLEMENTED_COMMANDS.has(first)) {
