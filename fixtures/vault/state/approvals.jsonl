@@ -1,2 +1,2 @@
-{"check_id":"acme-net-debt-ratio","spec_hash":"7f5c41f7b9a2e8c1d4a3f6b2e9c0d1a2b3c4d5e6f708192a3b4c5d6e7f8091a2","approver":"synthetic-reviewer","approval_ref":"review-2026-q3-acme","approved_at":"2026-11-01T12:00:00Z"}
-{"check_id":"nordic-ebit-margin","spec_hash":"1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809","approver":"synthetic-reviewer","approval_ref":"review-2026-h1-nordic","approved_at":"2026-08-18T12:00:00Z"}
+{"check_id":"acme-net-debt-ratio","spec_hash":"ae5a1dbe2eb58291764793cfa39d37f81553e4b9ab09b121d7ca45781fd22eab","approver":"synthetic-reviewer","approval_ref":"review-2026-q3-acme","approved_at":"2026-11-01T12:00:00Z"}
+{"check_id":"nordic-ebit-margin","spec_hash":"c4fdac2f1c405f1bdcab94d3f8dcf9601773b9349b0997c5b3115b166b691efb","approver":"synthetic-reviewer","approval_ref":"review-2026-h1-nordic","approved_at":"2026-08-18T12:00:00Z"}

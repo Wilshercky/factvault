@@ -10,7 +10,8 @@
   "exports": {
     ".": "./src/index.mjs",
     "./decimal": "./src/decimal/index.mjs",
-    "./vault": "./src/vault/index.mjs"
+    "./vault": "./src/vault/index.mjs",
+    "./check": "./src/check/index.mjs"
   },
   "bin": {
     "factvault": "./bin/factvault.mjs"

@@ -1,4 +1,4 @@
-import { parseDecimal, tryDecimal } from '../decimal/index.mjs';
+import { MAX_SCALE, ROUNDING_MODES, parseDecimal, tryDecimal } from '../decimal/index.mjs';
 
 export const VAULT_DIRS = Object.freeze([
   'world/entities',
@@ -85,6 +85,22 @@ export const FRESHNESS_SLA_DEFAULTS = Object.freeze({
   'semi-annual': 210,
 });
 
+export function getCadenceFreshnessCeiling(cadence) {
+  if (typeof cadence !== 'string') return null;
+  if (Object.hasOwn(FRESHNESS_SLA_DEFAULTS, cadence)) {
+    return FRESHNESS_SLA_DEFAULTS[cadence];
+  }
+  return null;
+}
+
+const FORBIDDEN_CLAIM_FIELDS_IN_FACT = Object.freeze([
+  'claim_id',
+  'source_type',
+  'recorded_at',
+  'summary',
+  'status',
+]);
+
 export const OPERATOR_NOTES_HEADING = '## Operator Notes';
 export const CHECKS_MARKER_START = '<!-- cli:checks:start -->';
 export const CHECKS_MARKER_END = '<!-- cli:checks:end -->';
@@ -101,6 +117,8 @@ const CHECK_STATE_SET = new Set(CHECK_STATES);
 const CHECK_OPERATOR_SET = new Set(CHECK_OPERATORS);
 const BINARY_AST_OPS = new Set(['add', 'sub', 'mul', 'div']);
 const UNARY_AST_OPS = new Set(['neg', 'abs']);
+const VALID_ROUNDING_MODE_SET = new Set(Object.values(ROUNDING_MODES));
+const FORBIDDEN_PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const ISO_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ISO_TIMESTAMP_REGEX =
@@ -108,7 +126,42 @@ const ISO_TIMESTAMP_REGEX =
 const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
 
 export function isPlainObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function hasForbiddenPrototypeKey(obj) {
+  for (const key of Object.keys(obj)) {
+    if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) return key;
+  }
+  return null;
+}
+
+function validateOptionalScaleAndRounding(obj, fieldPath, errors) {
+  if (Object.hasOwn(obj, 'scale') && obj.scale !== undefined) {
+    if (
+      typeof obj.scale !== 'number' ||
+      !Number.isInteger(obj.scale) ||
+      obj.scale < 0 ||
+      obj.scale > MAX_SCALE
+    ) {
+      errors.push({
+        code: 'INVALID_SCALE',
+        message: `${fieldPath}.scale must be an integer in [0, ${MAX_SCALE}]`,
+      });
+    }
+  }
+  if (Object.hasOwn(obj, 'rounding') && obj.rounding !== undefined) {
+    if (typeof obj.rounding !== 'string' || !VALID_ROUNDING_MODE_SET.has(obj.rounding)) {
+      errors.push({
+        code: 'INVALID_ROUNDING',
+        message: `${fieldPath}.rounding must be one of: ${Object.values(ROUNDING_MODES).join(', ')}`,
+      });
+    }
+  }
 }
 
 function isNonEmptyString(value) {
@@ -248,7 +301,16 @@ export function validateAstExpression(node) {
       return;
     }
 
-    const op = current.op;
+    const forbiddenKey = hasForbiddenPrototypeKey(current);
+    if (forbiddenKey !== null) {
+      errors.push({
+        code: 'FORBIDDEN_PROTOTYPE_KEY',
+        message: `${fieldPath} contains forbidden prototype key "${forbiddenKey}"`,
+      });
+      return;
+    }
+
+    const op = Object.hasOwn(current, 'op') ? current.op : undefined;
     if (typeof op !== 'string') {
       errors.push({
         code: 'INVALID_AST_OP',
@@ -259,14 +321,23 @@ export function validateAstExpression(node) {
 
     const keys = Object.keys(current);
     if (op === 'fact') {
-      if (!isNonEmptyString(current.metric)) {
+      const metric = Object.hasOwn(current, 'metric') ? current.metric : undefined;
+      if (!isNonEmptyString(metric)) {
         errors.push({
           code: 'INVALID_AST_FACT',
           message: `${fieldPath}.metric must be a non-empty string`,
         });
       }
+      if (Object.hasOwn(current, 'period_end') && current.period_end !== undefined) {
+        if (!isValidIsoDate(current.period_end)) {
+          errors.push({
+            code: 'INVALID_ISO_DATE',
+            message: `${fieldPath}.period_end "${String(current.period_end)}" must be a valid YYYY-MM-DD calendar date`,
+          });
+        }
+      }
       for (const key of keys) {
-        if (key !== 'op' && key !== 'metric') {
+        if (key !== 'op' && key !== 'metric' && key !== 'period_end') {
           errors.push({
             code: 'UNEXPECTED_AST_FIELD',
             message: `${fieldPath} contains unexpected field "${key}" for op "fact"`,
@@ -277,7 +348,8 @@ export function validateAstExpression(node) {
     }
 
     if (op === 'literal') {
-      const decCheck = validateExactDecimalString(current.value, `${fieldPath}.value`);
+      const literalVal = Object.hasOwn(current, 'value') ? current.value : undefined;
+      const decCheck = validateExactDecimalString(literalVal, `${fieldPath}.value`);
       if (!decCheck.ok) {
         errors.push({ code: decCheck.code, message: decCheck.message });
       }
@@ -293,16 +365,21 @@ export function validateAstExpression(node) {
     }
 
     if (BINARY_AST_OPS.has(op)) {
+      const allowedDivKeys = op === 'div';
       for (const key of keys) {
-        if (key !== 'op' && key !== 'left' && key !== 'right') {
+        const isDivOpt = allowedDivKeys && (key === 'scale' || key === 'rounding');
+        if (key !== 'op' && key !== 'left' && key !== 'right' && !isDivOpt) {
           errors.push({
             code: 'UNEXPECTED_AST_FIELD',
             message: `${fieldPath} contains unexpected field "${key}" for op "${op}"`,
           });
         }
       }
-      visit(current.left, depth + 1, `${fieldPath}.left`);
-      visit(current.right, depth + 1, `${fieldPath}.right`);
+      if (allowedDivKeys) {
+        validateOptionalScaleAndRounding(current, fieldPath, errors);
+      }
+      visit(Object.hasOwn(current, 'left') ? current.left : undefined, depth + 1, `${fieldPath}.left`);
+      visit(Object.hasOwn(current, 'right') ? current.right : undefined, depth + 1, `${fieldPath}.right`);
       return;
     }
 
@@ -315,7 +392,7 @@ export function validateAstExpression(node) {
           });
         }
       }
-      visit(current.arg, depth + 1, `${fieldPath}.arg`);
+      visit(Object.hasOwn(current, 'arg') ? current.arg : undefined, depth + 1, `${fieldPath}.arg`);
       return;
     }
 
@@ -383,6 +460,14 @@ export function validateFactRecord(record, expectedEntityId) {
   const errors = [];
   if (!isPlainObject(record)) {
     return [{ code: 'INVALID_FACT_SCHEMA', message: 'Fact record must be a JSON object' }];
+  }
+  for (const forbiddenField of FORBIDDEN_CLAIM_FIELDS_IN_FACT) {
+    if (Object.hasOwn(record, forbiddenField)) {
+      errors.push({
+        code: 'CLAIM_FIELD_IN_FACT',
+        message: `Fact record must not contain quarantined claim field "${forbiddenField}"`,
+      });
+    }
   }
   if (typeof record.fact_id !== 'string' || !RECORD_ID_REGEX.test(record.fact_id)) {
     errors.push({
@@ -550,6 +635,13 @@ export function validateCheckSpec(spec, expectedEntityId) {
   if (!isPlainObject(spec)) {
     return [{ code: 'INVALID_CHECK_SCHEMA', message: 'Check spec must be a JSON object' }];
   }
+  const forbiddenKey = hasForbiddenPrototypeKey(spec);
+  if (forbiddenKey !== null) {
+    errors.push({
+      code: 'FORBIDDEN_PROTOTYPE_KEY',
+      message: `Check spec contains forbidden prototype key "${forbiddenKey}"`,
+    });
+  }
   if (typeof spec.check_id !== 'string' || !RECORD_ID_REGEX.test(spec.check_id)) {
     errors.push({
       code: 'INVALID_CHECK_ID',
@@ -608,6 +700,7 @@ export function validateCheckSpec(spec, expectedEntityId) {
   if (!thresholdCheck.ok) {
     errors.push({ code: thresholdCheck.code, message: thresholdCheck.message });
   }
+  validateOptionalScaleAndRounding(spec, 'check', errors);
   for (const astErr of validateAstExpression(spec.expression)) {
     errors.push(astErr);
   }

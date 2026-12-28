@@ -20,6 +20,7 @@ export {
   STATE_FILES,
   VAULT_DIRS,
   VAULT_RULES_FILENAME,
+  getCadenceFreshnessCeiling,
   isPlainObject,
   isSafeFilename,
   isSafeRelativePath,
@@ -40,4 +41,4 @@ export {
 } from './contract.mjs';
 
 export { VAULT_RULES_CONTENT, initVault } from './init.mjs';
-export { assertCleanLensGit, lintVault } from './lint.mjs';
+export { assertCleanLensGit, lintVault, scanPrivacyViolations } from './lint.mjs';
