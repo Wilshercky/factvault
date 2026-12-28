@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1532,4 +1533,114 @@ test('B6: docs/architecture.svg has zero CSS fill vs presentation attribute conf
     }
   }
   assert.ok(textCount > 30, 'Expected architecture.svg to contain diagram text labels');
+});
+
+test('B1.1: crypto.randomBytes failure on call 2 and unexpected mid-commit throws preserve all-or-nothing atomicity', (t) => {
+  // 1. Exact B1.1 repro: crypto.randomBytes throws on call 2 -> precomputed before any write, zero disk mutations
+  {
+    const vaultDir = copyFixtureVault(t);
+    const workDir = makeTempDir(t, 'factvault-m5-b11-rng-');
+    const fixtureFile = path.join(workDir, 'batch.json');
+    writeJson(fixtureFile, {
+      schema_version: 1,
+      adapter: 'normalized-json',
+      claims: [makeClaim({ claim_id: 'acme-claim-b11-rng' })],
+      facts: [makeFact({ fact_id: 'acme-fact-b11-rng', metric: 'free_cash_flow', value: '91000000.00' })],
+    });
+
+    const claimsDir = path.join(vaultDir, 'world/claims');
+    const factsDir = path.join(vaultDir, 'world/facts');
+    const claimsPath = path.join(claimsDir, 'acme-corp.jsonl');
+    const factsPath = path.join(factsDir, 'acme-corp.jsonl');
+    const origClaimsBuf = fs.readFileSync(claimsPath);
+    const origFactsBuf = fs.readFileSync(factsPath);
+
+    const origRandomBytes = crypto.randomBytes;
+    let rngCalls = 0;
+    crypto.randomBytes = function patchedRandomBytes(...args) {
+      rngCalls += 1;
+      if (rngCalls >= 2) {
+        const err = new Error('synthetic entropy exhaustion');
+        err.code = 'ERR_CRYPTO_OPERATION_FAILED';
+        throw err;
+      }
+      return origRandomBytes.apply(this, args);
+    };
+
+    let res;
+    try {
+      res = ingestVault(vaultDir, { fixturePath: fixtureFile });
+    } finally {
+      crypto.randomBytes = origRandomBytes;
+    }
+
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'IO_WRITE_ERROR');
+    assert.ok(Array.isArray(res.errors) && res.errors.length >= 1);
+    assert.equal(Buffer.compare(fs.readFileSync(claimsPath), origClaimsBuf), 0);
+    assert.equal(Buffer.compare(fs.readFileSync(factsPath), origFactsBuf), 0);
+    assert.deepEqual(
+      fs.readdirSync(claimsDir).filter((n) => n.endsWith('.tmp')),
+      []
+    );
+    assert.deepEqual(
+      fs.readdirSync(factsDir).filter((n) => n.endsWith('.tmp')),
+      []
+    );
+    assert.equal(lintVault(vaultDir).ok, true);
+  }
+
+  // 2. Mid-commit throw on entry 2 (after entry 1 already committed) rolls back entry 1 cleanly
+  {
+    const vaultDir = copyFixtureVault(t);
+    const workDir = makeTempDir(t, 'factvault-m5-b11-commit-');
+    const fixtureFile = path.join(workDir, 'batch-commit.json');
+    writeJson(fixtureFile, {
+      schema_version: 1,
+      adapter: 'normalized-json',
+      claims: [makeClaim({ claim_id: 'acme-claim-b11-commit' })],
+      facts: [makeFact({ fact_id: 'acme-fact-b11-commit', metric: 'free_cash_flow', value: '92000000.00' })],
+    });
+
+    const claimsDir = path.join(vaultDir, 'world/claims');
+    const factsDir = path.join(vaultDir, 'world/facts');
+    const claimsPath = path.join(claimsDir, 'acme-corp.jsonl');
+    const factsPath = path.join(factsDir, 'acme-corp.jsonl');
+    const origClaimsBuf = fs.readFileSync(claimsPath);
+    const origFactsBuf = fs.readFileSync(factsPath);
+
+    const origRenameSync = fs.renameSync;
+    let renameCalls = 0;
+    fs.renameSync = function patchedRenameSync(...args) {
+      renameCalls += 1;
+      if (renameCalls >= 2) {
+        const err = new Error('synthetic mid-commit rename failure');
+        err.code = 'EIO';
+        throw err;
+      }
+      return origRenameSync.apply(this, args);
+    };
+
+    let res;
+    try {
+      res = ingestVault(vaultDir, { fixturePath: fixtureFile });
+    } finally {
+      fs.renameSync = origRenameSync;
+    }
+
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'IO_WRITE_ERROR');
+    assert.equal(res.errors.some((e) => e.code === 'ROLLBACK_FAILED'), false);
+    assert.equal(Buffer.compare(fs.readFileSync(claimsPath), origClaimsBuf), 0);
+    assert.equal(Buffer.compare(fs.readFileSync(factsPath), origFactsBuf), 0);
+    assert.deepEqual(
+      fs.readdirSync(claimsDir).filter((n) => n.endsWith('.tmp')),
+      []
+    );
+    assert.deepEqual(
+      fs.readdirSync(factsDir).filter((n) => n.endsWith('.tmp')),
+      []
+    );
+    assert.equal(lintVault(vaultDir).ok, true);
+  }
 });

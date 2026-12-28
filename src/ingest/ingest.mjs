@@ -149,37 +149,72 @@ function readConfinedRawBuffer(realRoot, relSegments) {
   };
 }
 
-function writeBufferAtomicConfined(realRoot, relSegments, buf) {
-  const target = resolveConfinedPath(realRoot, relSegments, {
-    mustExist: false,
-    expectType: 'file',
-    allowLeafSymlink: false,
-  });
-  if (!target.ok) return target;
-
-  const dir = path.dirname(target.fullPath);
-  const base = path.basename(target.fullPath);
-  const nonce = crypto.randomBytes(6).toString('hex');
-  const tmpPath = path.join(dir, `.${base}.${process.pid}.${nonce}.tmp`);
+function writeBufferAtomicConfined(realRoot, relSegments, buf, precomputedNonce) {
+  let tmpPath = null;
+  let relPath = Array.isArray(relSegments) ? relSegments.join('/') : '.';
 
   try {
+    const target = resolveConfinedPath(realRoot, relSegments, {
+      mustExist: false,
+      expectType: 'file',
+      allowLeafSymlink: false,
+    });
+    if (!target.ok) return target;
+    relPath = target.relPath;
+
+    const dir = path.dirname(target.fullPath);
+    const base = path.basename(target.fullPath);
+    const nonce =
+      typeof precomputedNonce === 'string' && precomputedNonce.length > 0
+        ? precomputedNonce
+        : crypto.randomBytes(6).toString('hex');
+    tmpPath = path.join(dir, `.${base}.${process.pid}.${nonce}.tmp`);
+
     fs.writeFileSync(tmpPath, buf, { flag: 'wx' });
     fs.renameSync(tmpPath, target.fullPath);
+    tmpPath = null;
+
+    return { ok: true, fullPath: target.fullPath, relPath: target.relPath };
   } catch (err) {
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {
-      // ignore cleanup error if tmp file was not created
+    if (tmpPath !== null) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error if tmp file was not created
+      }
     }
     return {
       ok: false,
       code: 'IO_WRITE_ERROR',
-      path: target.relPath,
-      message: `Cannot write "${target.relPath}" (${err?.code || 'ERR'}): ${err.message}`,
+      path: relPath,
+      message: `Cannot write "${relPath}" (${err?.code || 'ERR'}): ${err?.message || String(err)}`,
     };
   }
+}
 
-  return { ok: true, fullPath: target.fullPath, relPath: target.relPath };
+function rollbackCommittedWrites(realRoot, writtenEntries, allErrors) {
+  for (let i = writtenEntries.length - 1; i >= 0; i -= 1) {
+    const prev = writtenEntries[i];
+    const targetFullPath = path.join(realRoot, ...prev.relSegments);
+    try {
+      if (!prev.existed) {
+        fs.unlinkSync(targetFullPath);
+      } else {
+        const st = fs.lstatSync(targetFullPath);
+        if (st.isFile() && !st.isSymbolicLink() && st.size >= prev.origBuffer.length) {
+          fs.truncateSync(targetFullPath, prev.origBuffer.length);
+        } else {
+          fs.writeFileSync(targetFullPath, prev.origBuffer);
+        }
+      }
+    } catch (rollbackErr) {
+      allErrors.push({
+        code: 'ROLLBACK_FAILED',
+        path: prev.relPath,
+        message: `Failed to roll back "${prev.relPath}" (${rollbackErr?.code || 'ERR'}): ${rollbackErr?.message || String(rollbackErr)}`,
+      });
+    }
+  }
 }
 
 function checkNoSymlinkChain(baseDir, segments, displayPath) {
@@ -1319,48 +1354,64 @@ function ingestVaultImpl(vaultDir, options = {}) {
 
   writePlan.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
 
+  // Precompute all temp nonces for the entire batch BEFORE touching any file on disk.
+  try {
+    for (const entry of writePlan) {
+      entry.nonce = crypto.randomBytes(6).toString('hex');
+    }
+  } catch (err) {
+    return failIngest(
+      'IO_WRITE_ERROR',
+      `Failed to prepare atomic write nonce (${err?.code || 'ERR'}): ${err?.message || String(err)}`,
+      { vaultRoot: realRoot, path: '.' }
+    );
+  }
+
   // 14. Execute atomic writes with ENOSPC-safe rollback (truncateSync / unlinkSync) and
   //     explicit ROLLBACK_FAILED reporting if any restore fails.
   const writtenEntries = [];
-  for (const entry of writePlan) {
-    const writeRes = writeBufferAtomicConfined(realRoot, entry.relSegments, entry.nextBuffer);
-    if (!writeRes.ok) {
-      const allErrors = [
-        {
-          code: writeRes.code,
+  let currentEntryPath = '.';
+  try {
+    for (const entry of writePlan) {
+      currentEntryPath = entry.relPath;
+      const writeRes = writeBufferAtomicConfined(
+        realRoot,
+        entry.relSegments,
+        entry.nextBuffer,
+        entry.nonce
+      );
+      if (!writeRes.ok) {
+        const allErrors = [
+          {
+            code: writeRes.code,
+            path: writeRes.path || entry.relPath,
+            message: writeRes.message,
+          },
+        ];
+        rollbackCommittedWrites(realRoot, writtenEntries, allErrors);
+        return failIngest(writeRes.code, writeRes.message, {
+          vaultRoot: realRoot,
           path: writeRes.path || entry.relPath,
-          message: writeRes.message,
-        },
-      ];
-      for (let i = writtenEntries.length - 1; i >= 0; i -= 1) {
-        const prev = writtenEntries[i];
-        const targetFullPath = path.join(realRoot, ...prev.relSegments);
-        try {
-          if (!prev.existed) {
-            fs.unlinkSync(targetFullPath);
-          } else {
-            const st = fs.lstatSync(targetFullPath);
-            if (st.isFile() && !st.isSymbolicLink() && st.size >= prev.origBuffer.length) {
-              fs.truncateSync(targetFullPath, prev.origBuffer.length);
-            } else {
-              fs.writeFileSync(targetFullPath, prev.origBuffer);
-            }
-          }
-        } catch (rollbackErr) {
-          allErrors.push({
-            code: 'ROLLBACK_FAILED',
-            path: prev.relPath,
-            message: `Failed to roll back "${prev.relPath}" (${rollbackErr?.code || 'ERR'}): ${rollbackErr?.message || String(rollbackErr)}`,
-          });
-        }
+          errors: allErrors,
+        });
       }
-      return failIngest(writeRes.code, writeRes.message, {
-        vaultRoot: realRoot,
-        path: writeRes.path || entry.relPath,
-        errors: allErrors,
-      });
+      writtenEntries.push(entry);
     }
-    writtenEntries.push(entry);
+  } catch (err) {
+    const primaryMessage = `Unexpected commit failure at "${currentEntryPath}" (${err?.code || 'ERR'}): ${err?.message || String(err)}`;
+    const allErrors = [
+      {
+        code: 'IO_WRITE_ERROR',
+        path: currentEntryPath,
+        message: primaryMessage,
+      },
+    ];
+    rollbackCommittedWrites(realRoot, writtenEntries, allErrors);
+    return failIngest('IO_WRITE_ERROR', primaryMessage, {
+      vaultRoot: realRoot,
+      path: currentEntryPath,
+      errors: allErrors,
+    });
   }
 
   const filesWritten = writePlan.map((w) => w.relPath);
