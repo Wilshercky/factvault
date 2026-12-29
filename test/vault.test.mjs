@@ -985,6 +985,12 @@ test('Issue #11: Guard #2 detects indented multiline YAML credential scalars wit
     ['key trailing whitespace/comment and blank/comment lines', 'notes.yaml', `${pwKey}:   # rotated\r\n\r\n  # synthetic comment\r\n  demo-opaque-value\r\n`],
     ['nested-indent credential key', 'notes.yaml', `service:\n  ${apiKey}:\n    demo-opaque-value\n`],
     ['sequence-item credential key', 'notes.yaml', `items:\n  - ${apiKey}:\n      demo-opaque-value\n`],
+    ['compact nested sequence credential key', 'notes.yaml', `- - ${apiKey}:\n      demo-opaque-value\n`],
+    ['quoted scalar with U+2028 line separator', 'notes.yaml', `${apiKey}:\n  "demo\u2028value"\n`],
+    ['key comment containing U+2028 line separator', 'notes.yaml', `${apiKey}: # note\u2028text\n  demo-opaque-value\n`],
+    ['intervening comment containing U+2029 paragraph separator', 'notes.yaml', `${apiKey}:\n  # note\u2029text\n  demo-opaque-value\n`],
+    ['quoted scalar with trailing U+2029 comment', 'notes.yaml', `${apiKey}:\n  "demo-opaque-value" # note\u2029tail\n`],
+    ['unquoted scalar with long trailing spaces (linear time)', 'notes.yaml', `${apiKey}:\n  demo${' '.repeat(16000)}\n`],
   ];
 
   for (const [label, fileName, content] of flaggedCases) {
@@ -1004,11 +1010,15 @@ test('Issue #11: Guard #2 detects indented multiline YAML credential scalars wit
   const safeCases = [
     ['safe nested YAML mapping LF', 'notes.yaml', `${apiKey}:\n  description: Synthetic schema field\n`],
     ['safe nested YAML mapping CRLF', 'notes.yaml', `${apiKey}:\r\n  description: Synthetic schema field\r\n`],
+    ['safe nested YAML mapping with U+2029 paragraph separator', 'notes.yaml', `${apiKey}:\n  description: demo\u2029value\n`],
+    ['safe nested YAML mapping with long trailing spaces (linear time)', 'notes.yaml', `${apiKey}:\n  description: demo${' '.repeat(16000)}\n`],
     ['safe double-quoted nested mapping key LF', 'notes.yaml', `${apiKey}:\n  "description": "Synthetic schema field"\n`],
     ['safe double-quoted nested mapping key CRLF', 'notes.yaml', `${apiKey}:\r\n  "description": "Synthetic schema field"\r\n`],
     ['safe single-quoted nested mapping key LF', 'notes.yaml', `${apiKey}:\n  'description': 'Synthetic schema field'\n`],
     ['safe single-quoted nested mapping key CRLF', 'notes.yaml', `${apiKey}:\r\n  'description': 'Synthetic schema field'\r\n`],
     ['sibling-indent non-continuation', 'notes.yaml', `service:\n  ${apiKey}:\n  demo-opaque-value\n`],
+    ['compact nested sequence exact-column sibling scalar', 'notes.yaml', `- - ${apiKey}:\n    demo-opaque-value\n`],
+    ['compact nested sequence exact-column sibling mapping', 'notes.yaml', `- - ${apiKey}:\n    other_key: value\n`],
     ['lower-indent non-continuation', 'notes.yaml', `service:\n  ${apiKey}:\ndemo-opaque-value\n`],
     ['empty double-quoted indented scalar', 'notes.yaml', `${apiKey}:\n  ""\n`],
     ['whitespace-only single-quoted indented scalar', 'notes.yaml', `${apiKey}:\n  '   '\n`],

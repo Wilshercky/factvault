@@ -467,23 +467,51 @@ test('Refs #9: clean-room-guard preserves fail-closed invariants at the non-AST 
   );
 
   // Standard escaped regexes and benign for-of / for-await headers pass cleanly,
-  // while forbidden calls in those headers are still caught
+  // while forbidden calls in ordinary for-of headers, for-await headers, and loop bodies are caught
   const tmpBenign = createValidFixture(t);
   fs.mkdirSync(path.join(tmpBenign, 'src'), { recursive: true });
   fs.writeFileSync(
     path.join(tmpBenign, 'src', 'benign-loops.mjs'),
-    'export async function demo(items) {\n  const re = /\\/\\//;\n  let async;\n  for await (async of items) { if (re.test(String(async))) return 1; }\n  return 0;\n}\n'
+    [
+      'export async function demo(items) {',
+      '  const re = /\\/\\//;',
+      '  for (const item of items) { if (re.test(String(item))) return 1; }',
+      '  let async;',
+      '  for await (async of items) { if (re.test(String(async))) return 2; }',
+      '  return 0;',
+      '}',
+      '',
+    ].join('\n')
   );
   const benignRes = runGuard(tmpBenign);
   assert.equal(benignRes.ok, true, `Unexpected guard errors: ${benignRes.errors.join('; ')}`);
 
-  const tmpBadLoop = createValidFixture(t);
-  fs.mkdirSync(path.join(tmpBadLoop, 'src'), { recursive: true });
-  fs.writeFileSync(
-    path.join(tmpBadLoop, 'src', 'bad-loop.mjs'),
-    `export async function demo(items) {\n  const re = /\\/\\//;\n  let async;\n  for await (async of items) { ${ev}("1"); }\n  return re;\n}\n`
-  );
-  const badLoopRes = runGuard(tmpBadLoop);
-  assert.equal(badLoopRes.ok, false);
-  assert.ok(badLoopRes.errors.some((e) => e.includes('src/bad-loop.mjs')));
+  const forbiddenLoopCases = [
+    [
+      'bad-for-of-header.mjs',
+      `export function demo() {\n  const re = /\\/\\//;\n  for (class extends class {} {}.foo of ${ev}("x")) { return re; }\n}\n`,
+    ],
+    [
+      'bad-for-await-header.mjs',
+      `export async function demo() {\n  const re = /\\/\\//;\n  let async;\n  for await (async of ${ev}("x")) { return re; }\n}\n`,
+    ],
+    [
+      'bad-for-await-body.mjs',
+      `export async function demo(items) {\n  const re = /\\/\\//;\n  let async;\n  for await (async of items) { ${ev}("1"); }\n  return re;\n}\n`,
+    ],
+  ];
+
+  for (const [filename, code] of forbiddenLoopCases) {
+    const tmpBadLoop = createValidFixture(t);
+    fs.mkdirSync(path.join(tmpBadLoop, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpBadLoop, 'src', filename), code);
+    const badLoopRes = runGuard(tmpBadLoop);
+    assert.equal(badLoopRes.ok, false, `Expected guard failure for ${filename}`);
+    assert.ok(
+      badLoopRes.errors.some(
+        (e) => e.includes('Dynamic eval call forbidden') && e.includes(`src/${filename}`)
+      ),
+      `Expected "Dynamic eval call forbidden" for src/${filename}, got: ${badLoopRes.errors.join('; ')}`
+    );
+  }
 });
