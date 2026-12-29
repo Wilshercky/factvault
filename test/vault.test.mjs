@@ -966,6 +966,77 @@ test('B2: Guard #2 catches quoted JSON/YAML keys and colon assignments for secre
   }
 });
 
+test('Issue #11: Guard #2 detects indented multiline YAML credential scalars without false positives on safe mappings', (t) => {
+  const apiKey = 'api_' + 'key';
+  const pwKey = 'pass' + 'word';
+
+  const flaggedCases = [
+    ['unquoted indented scalar LF', 'notes.yaml', `${apiKey}:\n  demo-opaque-value\n`],
+    ['unquoted indented scalar CRLF', 'notes.yaml', `${apiKey}:\r\n  demo-opaque-value\r\n`],
+    ['double-quoted indented scalar LF', 'notes.yaml', `${apiKey}:\n  "demo-opaque-value"\n`],
+    ['double-quoted indented scalar CRLF', 'notes.yaml', `${apiKey}:\r\n  "demo-opaque-value"\r\n`],
+    ['double-quoted scalar with colon LF', 'notes.yaml', `${apiKey}:\n  "demo:opaque-value"\n`],
+    ['double-quoted scalar with colon-space CRLF', 'notes.yaml', `${apiKey}:\r\n  "demo: opaque-value"\r\n`],
+    ['single-quoted indented scalar LF', 'notes.yaml', `${apiKey}:\n  'demo-opaque-value'\n`],
+    ['single-quoted indented scalar CRLF', 'notes.yaml', `${apiKey}:\r\n  'demo-opaque-value'\r\n`],
+    ['single-quoted URL scalar with colon', 'notes.yaml', `${apiKey}:\n  'https://example.test:8443/token'\n`],
+    ['unquoted scalar with non-mapping colon', 'notes.yaml', `${apiKey}:\n  tok:demo-opaque-value\n`],
+    ['unquoted scalar with trailing comment colon', 'notes.yaml', `${apiKey}:\n  demo-opaque-value # note: synthetic\n`],
+    ['key trailing whitespace/comment and blank/comment lines', 'notes.yaml', `${pwKey}:   # rotated\r\n\r\n  # synthetic comment\r\n  demo-opaque-value\r\n`],
+    ['nested-indent credential key', 'notes.yaml', `service:\n  ${apiKey}:\n    demo-opaque-value\n`],
+    ['sequence-item credential key', 'notes.yaml', `items:\n  - ${apiKey}:\n      demo-opaque-value\n`],
+    ['compact nested sequence credential key', 'notes.yaml', `- - ${apiKey}:\n      demo-opaque-value\n`],
+    ['quoted scalar with U+2028 line separator', 'notes.yaml', `${apiKey}:\n  "demo\u2028value"\n`],
+    ['key comment containing U+2028 line separator', 'notes.yaml', `${apiKey}: # note\u2028text\n  demo-opaque-value\n`],
+    ['intervening comment containing U+2029 paragraph separator', 'notes.yaml', `${apiKey}:\n  # note\u2029text\n  demo-opaque-value\n`],
+    ['quoted scalar with trailing U+2029 comment', 'notes.yaml', `${apiKey}:\n  "demo-opaque-value" # note\u2029tail\n`],
+    ['unquoted scalar with long trailing spaces (linear time)', 'notes.yaml', `${apiKey}:\n  demo${' '.repeat(16000)}\n`],
+  ];
+
+  for (const [label, fileName, content] of flaggedCases) {
+    const v = copyFixtureVault(t);
+    fs.writeFileSync(path.join(v, fileName), content, 'utf8');
+    const r = lintVault(v);
+    assert.equal(r.ok, false, `Expected Guard #2 failure for ${label}`);
+    assert.ok(
+      r.errors.some(
+        (e) =>
+          e.guard === 'privacy_secret_scan' && e.code === 'CREDENTIAL_ASSIGNMENT_DETECTED'
+      ),
+      `Expected CREDENTIAL_ASSIGNMENT_DETECTED for ${label}, got: ${JSON.stringify(r.errors)}`
+    );
+  }
+
+  const safeCases = [
+    ['safe nested YAML mapping LF', 'notes.yaml', `${apiKey}:\n  description: Synthetic schema field\n`],
+    ['safe nested YAML mapping CRLF', 'notes.yaml', `${apiKey}:\r\n  description: Synthetic schema field\r\n`],
+    ['safe nested YAML mapping with U+2029 paragraph separator', 'notes.yaml', `${apiKey}:\n  description: demo\u2029value\n`],
+    ['safe nested YAML mapping with long trailing spaces (linear time)', 'notes.yaml', `${apiKey}:\n  description: demo${' '.repeat(16000)}\n`],
+    ['safe double-quoted nested mapping key LF', 'notes.yaml', `${apiKey}:\n  "description": "Synthetic schema field"\n`],
+    ['safe double-quoted nested mapping key CRLF', 'notes.yaml', `${apiKey}:\r\n  "description": "Synthetic schema field"\r\n`],
+    ['safe single-quoted nested mapping key LF', 'notes.yaml', `${apiKey}:\n  'description': 'Synthetic schema field'\n`],
+    ['safe single-quoted nested mapping key CRLF', 'notes.yaml', `${apiKey}:\r\n  'description': 'Synthetic schema field'\r\n`],
+    ['sibling-indent non-continuation', 'notes.yaml', `service:\n  ${apiKey}:\n  demo-opaque-value\n`],
+    ['compact nested sequence exact-column sibling scalar', 'notes.yaml', `- - ${apiKey}:\n    demo-opaque-value\n`],
+    ['compact nested sequence exact-column sibling mapping', 'notes.yaml', `- - ${apiKey}:\n    other_key: value\n`],
+    ['lower-indent non-continuation', 'notes.yaml', `service:\n  ${apiKey}:\ndemo-opaque-value\n`],
+    ['empty double-quoted indented scalar', 'notes.yaml', `${apiKey}:\n  ""\n`],
+    ['whitespace-only single-quoted indented scalar', 'notes.yaml', `${apiKey}:\n  '   '\n`],
+    ['Markdown heading with key name', 'notes.md', `## ${apiKey}:\n  demo-opaque-value\n`],
+  ];
+
+  for (const [label, fileName, content] of safeCases) {
+    const v = copyFixtureVault(t);
+    fs.writeFileSync(path.join(v, fileName), content, 'utf8');
+    const r = lintVault(v);
+    assert.equal(
+      r.ok,
+      true,
+      `Expected no Guard #2 false positive for ${label}, got: ${JSON.stringify(r.errors)}`
+    );
+  }
+});
+
 test('B3: lintVault requires all three state/* files and strictly validates last-run.json entries', (t) => {
   for (const stateFile of [
     'state/approvals.jsonl',

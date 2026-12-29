@@ -372,6 +372,163 @@ function checkStructuredFilename(relPath, isDirectory, errors) {
   }
 }
 
+const YAML_CREDENTIAL_KEY_AT_START_REGEX = new RegExp(
+  '^(?:' + SECRET_KEY_NAMES + ')[ \\t]*:',
+  'i'
+);
+const YAML_NON_SCALAR_START_REGEX = /^(?:[{[\]},;]|-(?:[ \t]|$)|\?(?:[ \t]|$))/;
+const YAML_PLAIN_MAPPING_SEP_REGEX = /:(?:[ \t]|$)/;
+
+function leadingIndentEnd(line, startIdx = 0) {
+  let idx = startIdx;
+  while (idx < line.length && (line[idx] === ' ' || line[idx] === '\t')) {
+    idx += 1;
+  }
+  return idx;
+}
+
+function trimEndHorizontal(str) {
+  let end = str.length;
+  while (end > 0 && (str[end - 1] === ' ' || str[end - 1] === '\t')) {
+    end -= 1;
+  }
+  return str.slice(0, end);
+}
+
+function isYamlBlankOrCommentLine(line) {
+  const idx = leadingIndentEnd(line);
+  return idx === line.length || line[idx] === '#';
+}
+
+function stripYamlTrailingComment(str) {
+  const commentIdx = str.search(/[ \t]#/);
+  const base = commentIdx === -1 ? str : str.slice(0, commentIdx);
+  return trimEndHorizontal(base);
+}
+
+function measureIndent(prefix) {
+  let col = 0;
+  for (let i = 0; i < prefix.length; i += 1) {
+    col += prefix[i] === '\t' ? 4 - (col % 4) : 1;
+  }
+  return col;
+}
+
+function parseYamlCredentialKeyIndent(line) {
+  let idx = leadingIndentEnd(line);
+  while (idx < line.length && line[idx] === '-') {
+    const nextIdx = leadingIndentEnd(line, idx + 1);
+    if (nextIdx === idx + 1) return -1;
+    idx = nextIdx;
+  }
+  const keyMatch = YAML_CREDENTIAL_KEY_AT_START_REGEX.exec(line.slice(idx));
+  if (!keyMatch) return -1;
+  const afterColon = line.slice(idx + keyMatch[0].length);
+  if (!isYamlBlankOrCommentLine(afterColon)) return -1;
+  return measureIndent(line.slice(0, idx));
+}
+
+function scanYamlQuotedScalarOrKey(lines, startIdx, keyIndent, quoteChar) {
+  const firstTrimmed = lines[startIdx].slice(leadingIndentEnd(lines[startIdx]));
+  let lineIdx = startIdx;
+  let pos = 1;
+  let hasNonWhitespace = false;
+
+  while (lineIdx < lines.length) {
+    const line = lineIdx === startIdx ? firstTrimmed : lines[lineIdx];
+    if (lineIdx > startIdx) {
+      const contIndentEnd = leadingIndentEnd(line);
+      if (
+        contIndentEnd < line.length &&
+        measureIndent(line.slice(0, contIndentEnd)) <= keyIndent
+      ) {
+        return { closed: false, isMappingKey: false, validScalarTrail: false, hasNonWhitespace: false };
+      }
+    }
+    while (pos < line.length) {
+      const ch = line[pos];
+      if (quoteChar === '"' && ch === '\\') {
+        if (pos + 1 < line.length) {
+          hasNonWhitespace = true;
+          pos += 2;
+          continue;
+        }
+        break;
+      }
+      if (quoteChar === "'" && ch === "'") {
+        if (pos + 1 < line.length && line[pos + 1] === "'") {
+          hasNonWhitespace = true;
+          pos += 2;
+          continue;
+        }
+        const trailing = line.slice(pos + 1);
+        const trailIdx = leadingIndentEnd(trailing);
+        return {
+          closed: true,
+          isMappingKey: trailIdx < trailing.length && trailing[trailIdx] === ':',
+          validScalarTrail: trailIdx === trailing.length || trailing[trailIdx] === '#',
+          hasNonWhitespace,
+        };
+      }
+      if (quoteChar === '"' && ch === '"') {
+        const trailing = line.slice(pos + 1);
+        const trailIdx = leadingIndentEnd(trailing);
+        return {
+          closed: true,
+          isMappingKey: trailIdx < trailing.length && trailing[trailIdx] === ':',
+          validScalarTrail: trailIdx === trailing.length || trailing[trailIdx] === '#',
+          hasNonWhitespace,
+        };
+      }
+      if (ch !== ' ' && ch !== '\t') {
+        hasNonWhitespace = true;
+      }
+      pos += 1;
+    }
+    lineIdx += 1;
+    pos = 0;
+  }
+
+  return { closed: false, isMappingKey: false, validScalarTrail: false, hasNonWhitespace: false };
+}
+
+function hasMultilineYamlCredentialAssignment(text) {
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const keyIndent = parseYamlCredentialKeyIndent(lines[i]);
+    if (keyIndent < 0) continue;
+
+    let j = i + 1;
+    while (j < lines.length && isYamlBlankOrCommentLine(lines[j])) {
+      j += 1;
+    }
+    if (j >= lines.length) continue;
+
+    const indentEnd = leadingIndentEnd(lines[j]);
+    if (measureIndent(lines[j].slice(0, indentEnd)) <= keyIndent) continue;
+
+    const trimmed = lines[j].slice(indentEnd);
+    if (trimmed.length === 0) continue;
+
+    if (trimmed[0] === '"' || trimmed[0] === "'") {
+      const quoted = scanYamlQuotedScalarOrKey(lines, j, keyIndent, trimmed[0]);
+      if (quoted.closed && !quoted.isMappingKey && quoted.validScalarTrail && quoted.hasNonWhitespace) {
+        return true;
+      }
+      continue;
+    }
+
+    if (YAML_NON_SCALAR_START_REGEX.test(trimmed)) continue;
+
+    const withoutComment = stripYamlTrailingComment(trimmed);
+    if (withoutComment.length === 0) continue;
+    if (YAML_PLAIN_MAPPING_SEP_REGEX.test(withoutComment)) continue;
+
+    return true;
+  }
+  return false;
+}
+
 function scanPrivacyContent(relPath, text, errors) {
   for (const rule of PRIVACY_CONTENT_RULES) {
     if (rule.regex.test(text)) {
@@ -382,6 +539,14 @@ function scanPrivacyContent(relPath, text, errors) {
         message: `${rule.label} detected in ${relPath}`,
       });
     }
+  }
+  if (hasMultilineYamlCredentialAssignment(text)) {
+    errors.push({
+      guard: GUARD_PRIVACY,
+      path: relPath,
+      code: 'CREDENTIAL_ASSIGNMENT_DETECTED',
+      message: `Multiline YAML credential or secret assignment detected in ${relPath}`,
+    });
   }
 }
 

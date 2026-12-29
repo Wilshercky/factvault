@@ -116,8 +116,17 @@ function decodeStringContent(rawBody) {
 
 /**
  * Bounded zero-dependency static hygiene scanner for JS comments, strings,
- * templates, and identifiers (not a full ECMAScript AST parser; see issue #9
- * for optional AST-grade hardening of obscure regex-vs-division grammar cases).
+ * templates, and identifiers. Intentionally does not implement full ECMAScript
+ * InputElementRegExp vs InputElementDiv parsing (Refs #9: obscure regex-literal
+ * vs division cases such as `for-of` headers with nested `class extends`
+ * heritage expressions and `for await (async of ...)` target disambiguation).
+ * `runGuard` still scans raw unstripped text of non-binary files for secrets
+ * and local paths, reports lexer errors it detects (unterminated strings,
+ * template literals/expressions, block comments, and invalid Unicode identifier
+ * escapes; `node --check` handles full JS syntax validation separately), and
+ * enforces `src/decimal/` bans on `parseFloat`/`Math`/`pow`/`Number` string or
+ * no-substitution template literals and `parseFloat`/`Math` identifiers, with a
+ * static-member allowlist for `Number`.
  */
 function scanJs(source) {
   const tokens = [];
