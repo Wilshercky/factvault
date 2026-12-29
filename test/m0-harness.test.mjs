@@ -433,3 +433,57 @@ test('runGuard still fails closed on secrets and local paths hidden inside JS co
   assert.ok(result.errors.some((e) => e.includes('GitHub')));
   assert.ok(result.errors.some((e) => e.includes('home path leak')));
 });
+
+test('Refs #9: clean-room-guard preserves fail-closed invariants at the non-AST scanner boundary', (t) => {
+  const syntheticToken = 'gh' + 'p_' + 'c'.repeat(36);
+  const syntheticLeak = '/Us' + 'ers/example/boundary.txt';
+  const ev = 'ev' + 'al';
+
+  // Raw secret/path scans operate on unstripped source even after obscure for-of / for-await regex shapes
+  const tmpSecrets = createValidFixture(t);
+  fs.mkdirSync(path.join(tmpSecrets, 'src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpSecrets, 'src', 'boundary-secret.mjs'),
+    `export async function demo() {\n  for (class extends class {} {}.foo of /[//]/.exec('/')) { /* ${syntheticToken} */ }\n  for await (async of /[//]/.exec('/')) { /* ${syntheticLeak} */ }\n}\n`
+  );
+  const secRes = runGuard(tmpSecrets);
+  assert.equal(secRes.ok, false);
+  assert.ok(secRes.errors.some((e) => e.includes('GitHub')));
+  assert.ok(secRes.errors.some((e) => e.includes('home path leak')));
+
+  // Unescaped `/*` inside a regex character class fails closed as an unterminated block comment
+  const tmpFailClosed = createValidFixture(t);
+  fs.mkdirSync(path.join(tmpFailClosed, 'src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpFailClosed, 'src', 'unclosed-regex-comment.mjs'),
+    `export const re = /[/*]/;\nexport const x = 1;\n`
+  );
+  const fcRes = runGuard(tmpFailClosed);
+  assert.equal(fcRes.ok, false);
+  assert.ok(
+    fcRes.errors.some(
+      (e) => e.includes('src/unclosed-regex-comment.mjs') && e.includes('Unterminated block comment')
+    )
+  );
+
+  // Standard escaped regexes and benign for-of / for-await headers pass cleanly,
+  // while forbidden calls in those headers are still caught
+  const tmpBenign = createValidFixture(t);
+  fs.mkdirSync(path.join(tmpBenign, 'src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpBenign, 'src', 'benign-loops.mjs'),
+    'export async function demo(items) {\n  const re = /\\/\\//;\n  let async;\n  for await (async of items) { if (re.test(String(async))) return 1; }\n  return 0;\n}\n'
+  );
+  const benignRes = runGuard(tmpBenign);
+  assert.equal(benignRes.ok, true, `Unexpected guard errors: ${benignRes.errors.join('; ')}`);
+
+  const tmpBadLoop = createValidFixture(t);
+  fs.mkdirSync(path.join(tmpBadLoop, 'src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpBadLoop, 'src', 'bad-loop.mjs'),
+    `export async function demo(items) {\n  const re = /\\/\\//;\n  let async;\n  for await (async of items) { ${ev}("1"); }\n  return re;\n}\n`
+  );
+  const badLoopRes = runGuard(tmpBadLoop);
+  assert.equal(badLoopRes.ok, false);
+  assert.ok(badLoopRes.errors.some((e) => e.includes('src/bad-loop.mjs')));
+});

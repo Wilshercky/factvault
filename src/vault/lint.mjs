@@ -372,6 +372,122 @@ function checkStructuredFilename(relPath, isDirectory, errors) {
   }
 }
 
+const YAML_CREDENTIAL_KEY_LINE_REGEX = new RegExp(
+  '^([ \\t]*(?:-[ \\t]+)?)(?:' + SECRET_KEY_NAMES + ')[ \\t]*:[ \\t]*(?:#.*)?$',
+  'i'
+);
+const YAML_BLANK_OR_COMMENT_REGEX = /^[ \t]*(?:#.*)?$/;
+const YAML_NON_SCALAR_START_REGEX = /^(?:[{[\]},;]|-(?:[ \t]|$)|\?(?:[ \t]|$))/;
+const YAML_TRAILING_COMMENT_REGEX = /[ \t]+#.*$/;
+const YAML_PLAIN_MAPPING_SEP_REGEX = /:(?:[ \t]|$)/;
+const YAML_QUOTED_MAPPING_SEP_REGEX = /^[ \t]*:/;
+const YAML_QUOTED_SCALAR_TRAIL_REGEX = /^[ \t]*(?:#.*)?$/;
+
+function measureIndent(prefix) {
+  let col = 0;
+  for (let i = 0; i < prefix.length; i += 1) {
+    col += prefix[i] === '\t' ? 4 - (col % 4) : 1;
+  }
+  return col;
+}
+
+function scanYamlQuotedScalarOrKey(lines, startIdx, keyIndent, quoteChar) {
+  const firstTrimmed = lines[startIdx].replace(/^[ \t]*/, '');
+  let lineIdx = startIdx;
+  let pos = 1;
+  let hasNonWhitespace = false;
+
+  while (lineIdx < lines.length) {
+    const line = lineIdx === startIdx ? firstTrimmed : lines[lineIdx];
+    if (lineIdx > startIdx && line.trim().length > 0) {
+      const contIndentMatch = /^([ \t]*)/.exec(line);
+      if (measureIndent(contIndentMatch[1]) <= keyIndent) {
+        return { closed: false, isMappingKey: false, validScalarTrail: false, hasNonWhitespace: false };
+      }
+    }
+    while (pos < line.length) {
+      const ch = line[pos];
+      if (quoteChar === '"' && ch === '\\') {
+        if (pos + 1 < line.length) {
+          hasNonWhitespace = true;
+          pos += 2;
+          continue;
+        }
+        break;
+      }
+      if (quoteChar === "'" && ch === "'") {
+        if (pos + 1 < line.length && line[pos + 1] === "'") {
+          hasNonWhitespace = true;
+          pos += 2;
+          continue;
+        }
+        const trailing = line.slice(pos + 1);
+        return {
+          closed: true,
+          isMappingKey: YAML_QUOTED_MAPPING_SEP_REGEX.test(trailing),
+          validScalarTrail: YAML_QUOTED_SCALAR_TRAIL_REGEX.test(trailing),
+          hasNonWhitespace,
+        };
+      }
+      if (quoteChar === '"' && ch === '"') {
+        const trailing = line.slice(pos + 1);
+        return {
+          closed: true,
+          isMappingKey: YAML_QUOTED_MAPPING_SEP_REGEX.test(trailing),
+          validScalarTrail: YAML_QUOTED_SCALAR_TRAIL_REGEX.test(trailing),
+          hasNonWhitespace,
+        };
+      }
+      if (ch !== ' ' && ch !== '\t') {
+        hasNonWhitespace = true;
+      }
+      pos += 1;
+    }
+    lineIdx += 1;
+    pos = 0;
+  }
+
+  return { closed: false, isMappingKey: false, validScalarTrail: false, hasNonWhitespace: false };
+}
+
+function hasMultilineYamlCredentialAssignment(text) {
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const keyMatch = YAML_CREDENTIAL_KEY_LINE_REGEX.exec(lines[i]);
+    if (!keyMatch) continue;
+    const keyIndent = measureIndent(keyMatch[1]);
+
+    let j = i + 1;
+    while (j < lines.length && YAML_BLANK_OR_COMMENT_REGEX.test(lines[j])) {
+      j += 1;
+    }
+    if (j >= lines.length) continue;
+
+    const indentMatch = /^([ \t]*)(.*)$/.exec(lines[j]);
+    if (measureIndent(indentMatch[1]) <= keyIndent) continue;
+
+    const trimmed = indentMatch[2];
+    if (trimmed.length === 0) continue;
+
+    if (trimmed[0] === '"' || trimmed[0] === "'") {
+      const quoted = scanYamlQuotedScalarOrKey(lines, j, keyIndent, trimmed[0]);
+      if (quoted.closed && !quoted.isMappingKey && quoted.validScalarTrail && quoted.hasNonWhitespace) {
+        return true;
+      }
+      continue;
+    }
+
+    if (YAML_NON_SCALAR_START_REGEX.test(trimmed)) continue;
+
+    const withoutComment = trimmed.replace(YAML_TRAILING_COMMENT_REGEX, '').trimEnd();
+    if (withoutComment.length === 0) continue;
+    if (YAML_PLAIN_MAPPING_SEP_REGEX.test(withoutComment)) continue;
+
+    return true;
+  }
+  return false;
+}
+
 function scanPrivacyContent(relPath, text, errors) {
   for (const rule of PRIVACY_CONTENT_RULES) {
     if (rule.regex.test(text)) {
@@ -382,6 +498,14 @@ function scanPrivacyContent(relPath, text, errors) {
         message: `${rule.label} detected in ${relPath}`,
       });
     }
+  }
+  if (hasMultilineYamlCredentialAssignment(text)) {
+    errors.push({
+      guard: GUARD_PRIVACY,
+      path: relPath,
+      code: 'CREDENTIAL_ASSIGNMENT_DETECTED',
+      message: `Multiline YAML credential or secret assignment detected in ${relPath}`,
+    });
   }
 }
 

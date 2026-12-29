@@ -116,8 +116,13 @@ function decodeStringContent(rawBody) {
 
 /**
  * Bounded zero-dependency static hygiene scanner for JS comments, strings,
- * templates, and identifiers (not a full ECMAScript AST parser; see issue #9
- * for optional AST-grade hardening of obscure regex-vs-division grammar cases).
+ * templates, and identifiers. Intentionally does not implement full ECMAScript
+ * InputElementRegExp vs InputElementDiv parsing (Refs #9: obscure regex-literal
+ * vs division cases such as `for-of` headers with nested `class extends`
+ * heritage expressions and `for await (async of ...)` target disambiguation).
+ * Security invariants remain fail-closed: raw unstripped text is always scanned
+ * for secrets/paths, malformed/unterminated constructs fail closed, and
+ * `src/decimal/` enforces a strict static token allowlist.
  */
 function scanJs(source) {
   const tokens = [];
