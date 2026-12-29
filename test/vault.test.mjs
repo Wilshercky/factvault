@@ -865,7 +865,7 @@ test('CLI supports init, lint, --json, --modifying-lens, and exits with 0 / 1 / 
 
   const verRes = runCli(['--version']);
   assert.equal(verRes.status, 0);
-  assert.match(verRes.stdout.trim(), /^factvault 0\.0\.1$/);
+  assert.match(verRes.stdout.trim(), /^factvault 0\.1\.0$/);
 });
 
 // --- Round-1 Blind Review Regression Tests (B1-B5) ---

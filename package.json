@@ -1,6 +1,6 @@
 {
   "name": "factvault",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Zero-dependency Node >=22 ESM exact-decimal research vault and deterministic SHA-256 human-gated thesis checker",
   "type": "module",
   "license": "Apache-2.0",

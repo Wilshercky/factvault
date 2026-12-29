@@ -238,7 +238,7 @@ test('CLI supports --help, -h, --version, -v and rejects unknown flags/commands'
     encoding: 'utf8',
   });
   assert.equal(versionRes.status, 0);
-  assert.match(versionRes.stdout.trim(), /^factvault 0\.0\.1$/);
+  assert.match(versionRes.stdout.trim(), /^factvault 0\.1\.0$/);
 
   const shortVersionRes = spawnSync(process.execPath, [CLI_PATH, '-v'], {
     encoding: 'utf8',
